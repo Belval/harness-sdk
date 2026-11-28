@@ -329,6 +329,22 @@ async fn a_wait_timeout_counts_cancelled_agents_instead_of_listing_them() {
     assert!(result.contains("(1 cancelled agents not shown)"), "{result}");
 }
 
+/// A wait on the user alone has no agents to report: its timeout says only that.
+#[tokio::test(start_paused = true)]
+async fn a_wait_timeout_on_the_user_alone_lists_no_status() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = vec![
+        tool_call("wait", "w", json!({"from": ["user"], "timeout_seconds": 1})),
+        say("done"),
+    ];
+    let (swarm, mut events, scripts) = swarm_with(vec![("a1", root)], dir.path());
+    spawn_root(&swarm, "go").await;
+    assert_eq!(reply_to(&mut events, USER).await, "done");
+    let sent = sent_text(&scripts.lock()["a1"].clone(), 1);
+    assert!(sent.contains("No messages within 1s."), "{sent}");
+    assert!(!sent.contains("Current status"), "{sent}");
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_wait_timeout_lists_only_the_waiters_own_agents() {
     let dir = tempfile::tempdir().unwrap();

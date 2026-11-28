@@ -1021,10 +1021,14 @@ fn timeout_summary(swarm: &Swarm, me: &str, from: &[String], seconds: u64) -> St
             "({elsewhere} other live agents in the swarm: list_agents shows them)"
         ));
     }
-    format!(
-        "No messages within {seconds}s. Current status:\n{}",
-        lines.join("\n")
-    )
+    // A wait only on `jobs` or the user has no agents to report.
+    match lines.is_empty() {
+        true => format!("No messages within {seconds}s."),
+        false => format!(
+            "No messages within {seconds}s. Current status:\n{}",
+            lines.join("\n")
+        ),
+    }
 }
 
 #[cfg(test)]
