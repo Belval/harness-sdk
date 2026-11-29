@@ -1660,6 +1660,43 @@ async fn an_agent_cancelled_in_wait_stops_and_its_child_stays_quiet() {
     assert!(mail.is_empty(), "{mail:?}");
 }
 
+/// A call that fails because credentials cannot be loaded (an expired session) waits and
+/// retries until they load, telling the user once, instead of failing the turn.
+#[tokio::test]
+async fn a_call_on_expired_credentials_waits_and_retries_and_tells_the_user_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let expired = || {
+        MockResponse::Error(strands_agents::Error::model(
+            "dispatch failure: an error occurred while loading credentials: external process exited",
+        ))
+    };
+    let scripts = scripts_of(vec![("a1", vec![expired(), expired(), expired(), say("back")])]);
+    let mut config = SwarmConfig::new(mock_factory(&scripts), dir.path());
+    config.credentials_poll = Duration::from_millis(10);
+    let (swarm, mut events) = Swarm::new(config);
+    spawn_root(&swarm, "go").await;
+    let mut notices = Vec::new();
+    let reply = tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(event) = events.recv().await {
+            if let SwarmEvent::Mail { to, mail } = event {
+                match (to.as_str(), mail.from.as_str()) {
+                    (USER, "credentials") => notices.push(mail.text),
+                    (USER, "a1") => return mail.text,
+                    _ => {}
+                }
+            }
+        }
+        unreachable!()
+    })
+    .await
+    .unwrap();
+    assert_eq!(reply, "back");
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(notices[0].contains("mwinit"), "{}", notices[0]);
+    assert_eq!(scripts.lock()["a1"].calls().len(), 4);
+    assert!(swarm.agents()[0].status.is_live());
+}
+
 #[tokio::test]
 async fn a_goal_the_judge_keeps_rejecting_ends_the_turn_after_the_attempt_cap() {
     use strands_agents::plugins::vended::{GoalLoop, ValidationOutcome};

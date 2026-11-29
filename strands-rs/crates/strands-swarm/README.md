@@ -238,6 +238,11 @@ STRANDS_SWARM_AWS_PROFILE=swarm STRANDS_SWARM_AWS_CONFIG_FILE=~/.config/strands-
   which a real `/stop` keeps. An agent
   that had finished its turn rests until its next message; a goal agent whose turn failed
   retries.
+- **Expired credentials.** A model call that fails because the provider's credentials cannot be
+  loaded (an SSO or Midway session ran out, so `credential_process` exits 1) waits a minute and
+  retries, until they load or the agent is cancelled, instead of failing the turn; the user gets
+  one FYI per outage saying what to renew. On 11-29 an expired Midway cookie cut model calls from
+  ~800 an hour to 4 and left agents `errored`, each needing a manual resume.
 - **Hard crashes.** The SDK adds a batch of tool calls to the conversation only once all of them
   finished, so each agent's batch in progress is also written ahead to
   `sessions/<agent>/open-batch.json`, synced to disk on each change. After a kill -9, OOM kill or

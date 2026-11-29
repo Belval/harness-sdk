@@ -43,6 +43,7 @@ mod calls;
 mod capacity;
 mod claims;
 mod collect;
+mod credentials;
 mod disk;
 mod dormant;
 mod due;
@@ -277,6 +278,9 @@ pub struct SwarmConfig {
     /// How long an idle agent with live children waits, once agent mail wakes it, for more mail
     /// to arrive before its turn starts ([`Swarm::mail_settle`]); `ZERO` starts at once.
     pub mail_settle: Duration,
+    /// How often a model call held on unloadable credentials retries
+    /// ([`credentials::CREDENTIALS_POLL`]).
+    pub credentials_poll: Duration,
     /// Swarm-wide token budget (input + output over all agents); once spent, model calls fail
     /// until [`Swarm::set_budget`] raises it. A resumed run keeps the budget it was saved with.
     pub budget_tokens: Option<u64>,
@@ -401,6 +405,7 @@ impl SwarmConfig {
             max_agents: 16,
             max_concurrent_calls: 32,
             mail_settle: Duration::ZERO,
+            credentials_poll: credentials::CREDENTIALS_POLL,
             budget_tokens: None,
             task_flag: None,
             run_id: uuid::Uuid::new_v4().simple().to_string()[..8].to_owned(),
@@ -936,6 +941,9 @@ struct Inner {
     /// Mail settle window in seconds set at runtime with [`Swarm::set_mail_settle`]; overrides
     /// the config.
     mail_settle: Mutex<Option<u64>>,
+    /// A model call failed on unloadable credentials and none has succeeded since
+    /// ([`credentials`]).
+    credentials_down: Mutex<bool>,
     budget: Mutex<Option<u64>>,
     /// Live-agent limit set at runtime with [`Swarm::set_max_agents`]; overrides the config.
     max_agents: Mutex<Option<usize>>,
@@ -1005,6 +1013,7 @@ impl Swarm {
             calls: Arc::default(),
             max_calls: Mutex::new(None),
             mail_settle: Mutex::new(None),
+            credentials_down: Mutex::new(false),
             budget: Mutex::new(config.budget_tokens),
             max_agents: Mutex::new(None),
             over_budget: Mutex::new(Vec::new()),
