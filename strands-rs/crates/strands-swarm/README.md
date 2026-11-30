@@ -238,6 +238,11 @@ STRANDS_SWARM_AWS_PROFILE=swarm STRANDS_SWARM_AWS_CONFIG_FILE=~/.config/strands-
   which a real `/stop` keeps. An agent
   that had finished its turn rests until its next message; a goal agent whose turn failed
   retries.
+- **Moving machines.** `--export DIR --run NAME` writes the run's state (`state.tar.gz`), a
+  `manifest.json` of each live agent's directory, repo, branch and HEAD, `git bundle`s of local
+  branches no remote has, each dirty worktree's diff and untracked files, and an `IMPORT.md` with
+  the steps on the new machine (same user and paths: agents keep absolute ones). Directories
+  outside git are listed, not copied.
 - **Expired credentials.** A model call that fails because the provider's credentials cannot be
   loaded (an SSO or Midway session ran out, so `credential_process` exits 1) waits a minute and
   retries, until they load or the agent is cancelled, instead of failing the turn; the user gets

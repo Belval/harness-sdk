@@ -21,6 +21,7 @@ pub mod compaction;
 pub mod cost;
 pub mod dashboard;
 pub mod digest;
+pub mod export;
 pub mod factory;
 pub mod files;
 pub mod gc;

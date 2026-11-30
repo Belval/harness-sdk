@@ -217,6 +217,11 @@ struct Cli {
     /// see `--prices`) and exit. Needs `--run`.
     #[arg(long, requires = "run")]
     cost: bool,
+    /// Write everything needed to move the run to another machine into DIR (which must not exist
+    /// or be empty) and exit: its state, a manifest of the agents' repos and branches, bundles of
+    /// unpushed branches, uncommitted work, and IMPORT.md with the steps. Needs `--run`.
+    #[arg(long, value_name = "DIR", requires = "run")]
+    export: Option<PathBuf>,
     /// JSON price table (USD per 1M tokens) over the built-in one, keyed by model-id substring:
     /// `{"opus": {"input": 5, "output": 25, "cache_read": 0.5, "cache_write": 6.25}}`; cache
     /// prices default to 0.1x and 1.25x input.
@@ -295,6 +300,12 @@ async fn run(cli: Cli) -> Result<Exit, Box<dyn std::error::Error>> {
             return Err(stale.into());
         }
         eprintln!("strands-swarm: {}", strands_swarm::selftest::run(dir).await?);
+        return Ok(Exit::Quit);
+    }
+    if let (Some(dest), Some(name)) = (&cli.export, &cli.run) {
+        let (dir, saved) = load_run(name).await?;
+        let lines = strands_swarm::export::export(&dir, &saved, dest)?;
+        lines.iter().for_each(|line| println!("{line}"));
         return Ok(Exit::Quit);
     }
     if cli.gc {
