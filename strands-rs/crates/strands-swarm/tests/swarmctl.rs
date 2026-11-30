@@ -697,3 +697,74 @@ fn restart_resumes_a_stopped_run_and_stop_tells_clients_they_are_detached() {
         "0"
     );
 }
+
+/// `swarmctl export` then `swarmctl import` on a "new machine" (another state home, the repo
+/// gone): the run, its repo and the agent's uncommitted work come back, and the run is resumed.
+#[test]
+fn a_run_exported_with_swarmctl_is_imported_and_resumed_with_its_repo() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sh = |script: &str| {
+        let ok = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(script)
+            .current_dir(tmp.path())
+            .status()
+            .unwrap();
+        assert!(ok.success(), "{script}");
+    };
+    sh(
+        "mkdir repo && cd repo && git init -q -b main && echo x > f && git add f \
+        && git -c user.email=a@b -c user.name=a commit -q -m one && echo y >> f",
+    );
+    // A fake tmux: no session runs, and a new one is only recorded.
+    let shims = tmp.path().join("shims");
+    std::fs::create_dir_all(&shims).unwrap();
+    let tmux = format!(
+        "#!/bin/sh\n[ \"$1\" = has-session ] && exit 1\necho \"$@\" >> '{}/tmux.calls'\n",
+        tmp.path().display()
+    );
+    std::fs::write(shims.join("tmux"), tmux).unwrap();
+    sh("chmod +x shims/tmux");
+    let path = format!("{}:{}", shims.display(), std::env::var("PATH").unwrap());
+    let old = tmp.path().join("old-state/strands-swarm/r1");
+    std::fs::create_dir_all(old.join("bin")).unwrap();
+    std::fs::copy(env!("CARGO_BIN_EXE_strands-swarm"), old.join("bin/current")).unwrap();
+    let repo = tmp.path().join("repo");
+    let state = serde_json::json!({
+        "run_id": "r1", "cwd": repo, "next_id": 2,
+        "agents": [{"id": "a1", "parent": "user", "cwd": repo, "task": "t", "status": "idle", "mailbox": []}],
+    });
+    std::fs::write(old.join("swarm.json"), state.to_string()).unwrap();
+    let swarmctl = |home: &str, args: &[&str]| {
+        let output = std::process::Command::new("bash")
+            .arg(SCRIPT)
+            .args(args)
+            .current_dir(tmp.path())
+            .env("XDG_STATE_HOME", tmp.path().join(home))
+            .env("PATH", &path)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+
+    let exported = swarmctl("old-state", &["export", "r1"]);
+    assert!(exported.contains("swarmctl import"), "{exported}");
+    std::fs::remove_dir_all(&repo).unwrap();
+    let imported = swarmctl("new-state", &["import", "r1.export.tar"]);
+
+    assert!(
+        tmp.path().join("new-state/strands-swarm/r1/swarm.json").exists(),
+        "{imported}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.join("f")).unwrap(),
+        "x\ny\n",
+        "{imported}"
+    );
+    let calls = std::fs::read_to_string(tmp.path().join("tmux.calls")).unwrap();
+    assert!(
+        calls.contains("new-session") && calls.contains("supervise r1"),
+        "{calls}"
+    );
+}

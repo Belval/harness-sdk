@@ -37,6 +37,12 @@ usage:
   swarmctl attach <run>                                  open the TUI (detach with C-b d)
   swarmctl status                                        list runs
   swarmctl boot <run> | unboot <run>                     resume <run> after every reboot (crontab @reboot)
+  swarmctl export <run> [file]                           stop <run> and write it, with its repos, worktrees and
+                                                         uncommitted work, to one file (default ./<run>.export.tar);
+                                                         SWARMCTL_BINARY=<newer binary> moves it with that one
+  swarmctl import <file> [old-host]                      on the new machine (same user and paths): restore all of
+                                                         it, rsync the agents' non-git directories from old-host
+                                                         (ssh; build output skipped), then resume the run
 Environment for the swarm (credentials, PATH) is captured at `start` into <state>/<run>/env.
 AWS settings for the swarm's own Bedrock calls go in STRANDS_SWARM_AWS_PROFILE,
 STRANDS_SWARM_AWS_CONFIG_FILE, STRANDS_SWARM_AWS_SHARED_CREDENTIALS_FILE and
@@ -265,6 +271,45 @@ do_restart() {
   echo "$(date -Is) $waited, supervisor respawned in pane $pane" | tee "$dir/restart.status"
 }
 
+export_run() {
+  local run="$1" dir; dir="$(run_dir "$run")"
+  local file; file="$(readlink -f "${2:-$PWD/$run.export.tar}")"
+  [[ -e "$file" ]] && die "$file exists"
+  # A run left running would go on changing what was just copied, and would run twice once
+  # imported.
+  running "$run" && stop "$run"
+  # SWARMCTL_BINARY: a newer binary to move the run with (installed as on `start`, the old one
+  # kept for a rollback), e.g. when the run's own predates --export.
+  if [[ -n "${SWARMCTL_BINARY:-}" ]]; then
+    [[ -x "$SWARMCTL_BINARY" ]] || die "$SWARMCTL_BINARY is not executable"
+    install -m 755 "$SWARMCTL_BINARY" "$dir/bin/current.new"
+    [[ -f "$dir/bin/current" ]] && mv -f "$dir/bin/current" "$dir/bin/previous"
+    mv "$dir/bin/current.new" "$dir/bin/current"
+  fi
+  [[ -x "$dir/bin/current" ]] || die "no binary for run $run"
+  "$dir/bin/current" --help | grep -q -- --export \
+    || die "the run's binary predates --export: set SWARMCTL_BINARY to a newer strands-swarm"
+  local tmp; tmp="$(mktemp -d "$(dirname "$file")/.export.XXXX")"
+  trap 'rm -rf "$tmp"' RETURN
+  "$dir/bin/current" --run "$run" --export "$tmp/$run.export"
+  tar -C "$tmp" -cf "$file" "$run.export"
+  echo "exported to $file ($(du -h "$file" | cut -f1)); run $run is stopped here"
+  echo "on the new machine: swarmctl import $file $(hostname -f)"
+}
+import_run() {
+  local file; file="$(readlink -f "$1")" host="${2:-}"
+  [[ -f "$file" ]] || die "no file $file"
+  local tmp; tmp="$(mktemp -d "$(dirname "$file")/.import.XXXX")"
+  trap 'rm -rf "$tmp"' RETURN
+  tar -C "$tmp" -xf "$file"
+  local src; src="$(echo "$tmp"/*.export)"
+  local run; run="$(basename "$src" .export)"
+  # The binary the run used travels in its state.
+  tar -C "$tmp" -xzf "$src/state.tar.gz" "$run/bin/current"
+  "$tmp/$run/bin/current" --import "$src" ${host:+--import-from "$host"}
+  resume "$run"
+}
+
 status() {
   [[ -d "$STATE" ]] || { echo "no runs"; return; }
   for dir in "$STATE"/*/; do
@@ -308,6 +353,8 @@ case "$cmd" in
   attach) tmux attach -t "$(session "$1")" ;;
   status) status ;;
   boot) boot "$1" ;;
+  export) (( $# >= 1 )) || { usage; exit 1; }; export_run "$@" ;;
+  import) (( $# >= 1 )) || { usage; exit 1; }; import_run "$@" ;;
   unboot) unboot "$1" ;;
   *) usage; exit 1 ;;
 esac

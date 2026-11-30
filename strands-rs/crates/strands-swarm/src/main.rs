@@ -222,6 +222,15 @@ struct Cli {
     /// unpushed branches, uncommitted work, and IMPORT.md with the steps. Needs `--run`.
     #[arg(long, value_name = "DIR", requires = "run")]
     export: Option<PathBuf>,
+    /// Put back on this machine a run that `--export` wrote into DIR: clone or fetch its repos,
+    /// recreate the agents' worktrees with their uncommitted work, restore its state, and exit.
+    /// `swarmctl resume <run>` then starts it.
+    #[arg(long, value_name = "DIR")]
+    import: Option<PathBuf>,
+    /// With `--import`: the old machine's ssh host, to rsync the agents' directories outside git
+    /// from (build output skipped).
+    #[arg(long, value_name = "HOST", requires = "import")]
+    import_from: Option<String>,
     /// JSON price table (USD per 1M tokens) over the built-in one, keyed by model-id substring:
     /// `{"opus": {"input": 5, "output": 25, "cache_read": 0.5, "cache_write": 6.25}}`; cache
     /// prices default to 0.1x and 1.25x input.
@@ -300,6 +309,13 @@ async fn run(cli: Cli) -> Result<Exit, Box<dyn std::error::Error>> {
             return Err(stale.into());
         }
         eprintln!("strands-swarm: {}", strands_swarm::selftest::run(dir).await?);
+        return Ok(Exit::Quit);
+    }
+    if let Some(src) = &cli.import {
+        let base = state::run_dir("_")?;
+        let base = base.parent().ok_or("no state directory")?;
+        let lines = strands_swarm::export::import(src, base, cli.import_from.as_deref())?;
+        lines.iter().for_each(|line| println!("{line}"));
         return Ok(Exit::Quit);
     }
     if let (Some(dest), Some(name)) = (&cli.export, &cli.run) {
