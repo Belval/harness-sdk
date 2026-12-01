@@ -247,7 +247,11 @@ STRANDS_SWARM_AWS_PROFILE=swarm STRANDS_SWARM_AWS_CONFIG_FILE=~/.config/strands-
   agents keep absolute ones) clones or fetches the repos, recreates the worktrees with their
   work, rsyncs the agents' directories outside git from the old host (build output skipped),
   restores the state and resumes the run. Underneath: `strands-swarm --export DIR --run NAME` and
-  `--import DIR [--import-from HOST]`. [docs/moving.md](docs/moving.md), also in every export as
+  `--import DIR [--import-from HOST|s3://…]`. Without ssh between the machines, `--dirs-to s3://…`
+  (`--export-dirs-to`) uploads the agents' directories outside git with `aws s3 sync` (build output
+  and checkouts left out, `--dirs-exclude GLOB` for more), and import pulls them from there. A
+  directory around other agents' directories and whole repos (an agent at the workspace root) is
+  a hub: only its top-level files are copied. [docs/moving.md](docs/moving.md), also in every export as
   `HOWTO.md`, is the how-to.
   The export also holds the user's memory file, and a `rustfactory/` folder with the live work in
   a [rustfactory](https://github.com/pedram-aws/rustfactory) product's layout:

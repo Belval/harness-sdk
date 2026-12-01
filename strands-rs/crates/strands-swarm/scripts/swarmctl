@@ -37,13 +37,17 @@ usage:
   swarmctl attach <run>                                  open the TUI (detach with C-b d)
   swarmctl status                                        list runs
   swarmctl boot <run> | unboot <run>                     resume <run> after every reboot (crontab @reboot)
-  swarmctl export <run> [file] [--stop]                  write <run>, with its repos, worktrees and uncommitted work,
+  swarmctl export <run> [file] [--stop] [--dirs-to s3://…] [--dirs-exclude GLOB]...
+                                                         write <run>, with its repos, worktrees and uncommitted work,
                                                          to one file (default ./<run>.export.tar) while it keeps
                                                          running (--stop: stop it first); SWARMCTL_BINARY=<newer
-                                                         binary> exports with that one and runs it after import
-  swarmctl import <file> [old-host]                      on the new machine (same user and paths): restore all of
-                                                         it, rsync the agents' non-git directories from old-host
-                                                         (ssh; build output skipped), then resume the run
+                                                         binary> exports with that one and runs it after import;
+                                                         --dirs-to uploads the agents' non-git directories to S3,
+                                                         which import then pulls from
+  swarmctl import <file> [old-host|s3://…]              on the new machine (same user and paths): restore all of
+                                                         it, copy the agents' non-git directories from old-host
+                                                         (ssh) or S3 (default: the export's --dirs-to), then
+                                                         resume the run
 Environment for the swarm (credentials, PATH) is captured at `start` into <state>/<run>/env.
 AWS settings for the swarm's own Bedrock calls go in STRANDS_SWARM_AWS_PROFILE,
 STRANDS_SWARM_AWS_CONFIG_FILE, STRANDS_SWARM_AWS_SHARED_CREDENTIALS_FILE and
@@ -273,8 +277,17 @@ do_restart() {
 }
 
 export_run() {
-  local stop_first=0 args=()
-  for arg in "$@"; do [[ "$arg" == --stop ]] && stop_first=1 || args+=("$arg"); done
+  local stop_first=0 args=() dirs=()
+  while (( $# )); do
+    case "$1" in
+      --stop) stop_first=1 ;;
+      # Upload the agents' directories outside git there (aws s3 sync), for import to pull.
+      --dirs-to) dirs+=(--export-dirs-to "$2"); shift ;;
+      --dirs-exclude) dirs+=(--export-dirs-exclude "$2"); shift ;;
+      *) args+=("$1") ;;
+    esac
+    shift
+  done
   local run="${args[0]}" dir; dir="$(run_dir "$run")"
   local file; file="$(readlink -f "${args[1]:-$PWD/$run.export.tar}")"
   [[ -e "$file" ]] && die "$file exists"
@@ -289,7 +302,7 @@ export_run() {
     || die "$binary predates --export: set SWARMCTL_BINARY to a newer strands-swarm"
   local tmp; tmp="$(mktemp -d "$(dirname "$file")/.export.XXXX")"
   trap 'rm -rf "$tmp"' RETURN
-  "$binary" --run "$run" --export "$tmp/$run.export"
+  "$binary" --run "$run" --export "$tmp/$run.export" ${dirs[@]+"${dirs[@]}"}
   install -m 755 "$binary" "$tmp/$run.export/strands-swarm"
   tar -C "$tmp" -cf "$file" "$run.export"
   echo "exported to $file ($(du -h "$file" | cut -f1))"

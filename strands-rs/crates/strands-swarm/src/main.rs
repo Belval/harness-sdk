@@ -222,13 +222,21 @@ struct Cli {
     /// unpushed branches, uncommitted work, and IMPORT.md with the steps. Needs `--run`.
     #[arg(long, value_name = "DIR", requires = "run")]
     export: Option<PathBuf>,
+    /// With `--export`: upload the agents' directories outside git (build output and checkouts
+    /// left out) under this `s3://` prefix, for `--import` to pull them from.
+    #[arg(long, value_name = "S3_PREFIX", requires = "export")]
+    export_dirs_to: Option<String>,
+    /// With `--export-dirs-to`: a glob to leave out of the upload (`*/corpus/*`); repeatable.
+    #[arg(long, value_name = "GLOB", requires = "export_dirs_to")]
+    export_dirs_exclude: Vec<String>,
     /// Put back on this machine a run that `--export` wrote into DIR: clone or fetch its repos,
     /// recreate the agents' worktrees with their uncommitted work, restore its state, and exit.
     /// `swarmctl resume <run>` then starts it.
     #[arg(long, value_name = "DIR")]
     import: Option<PathBuf>,
-    /// With `--import`: the old machine's ssh host, to rsync the agents' directories outside git
-    /// from (build output skipped).
+    /// With `--import`: the old machine's ssh host, or an `s3://` prefix, to copy the agents'
+    /// directories outside git from (build output skipped). Defaults to the export's
+    /// `--export-dirs-to` prefix.
     #[arg(long, value_name = "HOST", requires = "import")]
     import_from: Option<String>,
     /// JSON price table (USD per 1M tokens) over the built-in one, keyed by model-id substring:
@@ -320,7 +328,11 @@ async fn run(cli: Cli) -> Result<Exit, Box<dyn std::error::Error>> {
     }
     if let (Some(dest), Some(name)) = (&cli.export, &cli.run) {
         let (dir, saved) = load_run(name).await?;
-        let lines = strands_swarm::export::export(&dir, &saved, dest)?;
+        let options = strands_swarm::export::ExportOptions {
+            dirs_to: cli.export_dirs_to.clone(),
+            dirs_exclude: cli.export_dirs_exclude.clone(),
+        };
+        let lines = strands_swarm::export::export(&dir, &saved, dest, &options)?;
         lines.iter().for_each(|line| println!("{line}"));
         return Ok(Exit::Quit);
     }

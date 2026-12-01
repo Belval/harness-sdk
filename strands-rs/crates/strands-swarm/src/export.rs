@@ -78,8 +78,26 @@ pub struct Manifest {
     pub agents: Vec<AgentPlace>,
     /// Shared git dir → its bundle.
     pub repos: BTreeMap<PathBuf, Repo>,
-    /// Working directories outside git, outermost only.
+    /// Working directories outside git, outermost only, copied whole (but for build output and
+    /// the checkouts inside them).
     pub not_in_git: Vec<PathBuf>,
+    /// Working directories outside git that hold other agents' directories and whole repos (an
+    /// agent at the workspace root): only their top-level files are copied.
+    #[serde(default)]
+    pub hubs: Vec<PathBuf>,
+    /// Where `--export-dirs-to` uploaded the directories outside git (`s3://…`); import pulls
+    /// them from there when given no source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dirs_in: Option<String>,
+}
+
+/// Options of [`export`].
+#[derive(Debug, Default, Clone)]
+pub struct ExportOptions {
+    /// Upload the directories outside git under this `s3://` prefix.
+    pub dirs_to: Option<String>,
+    /// More globs to leave out of them (`*/corpus/*`), as `aws s3 sync --exclude` takes.
+    pub dirs_exclude: Vec<String>,
 }
 
 /// How to bring the agents back, in every export (`docs/moving.md`).
@@ -91,7 +109,12 @@ fn io(error: impl std::fmt::Display) -> String {
 
 /// Export the run in `run_dir` (saved as `saved`) into `dest`, which must not exist or be empty.
 /// Returns a line per step for the user.
-pub fn export(run_dir: &Path, saved: &SwarmState, dest: &Path) -> Result<Vec<String>, String> {
+pub fn export(
+    run_dir: &Path,
+    saved: &SwarmState,
+    dest: &Path,
+    options: &ExportOptions,
+) -> Result<Vec<String>, String> {
     if dest.exists() && std::fs::read_dir(dest).map_err(io)?.next().is_some() {
         return Err(format!("{} is not empty", dest.display()));
     }
@@ -170,14 +193,37 @@ pub fn export(run_dir: &Path, saved: &SwarmState, dest: &Path) -> Result<Vec<Str
             agent.saved
         ));
     }
-    let manifest = Manifest {
+    let plain: BTreeSet<PathBuf> = agents
+        .iter()
+        .filter(|a| a.repo.is_none())
+        .map(|a| a.dir.clone())
+        .collect();
+    let mains: BTreeSet<PathBuf> = repos.keys().map(|repo| main_checkout(repo)).collect();
+    let (hubs, whole): (Vec<PathBuf>, Vec<PathBuf>) =
+        plain.iter().cloned().partition(|dir| is_hub(dir, &plain, &mains));
+    let mut manifest = Manifest {
         run,
         exported_at: chrono::Utc::now().to_rfc3339(),
         version: crate::version::display().to_owned(),
-        not_in_git: outermost(agents.iter().filter(|a| a.repo.is_none()).map(|a| a.dir.clone())),
+        not_in_git: outermost(whole.into_iter()),
+        hubs,
+        dirs_in: None,
         agents,
         repos,
     };
+    if let Some(prefix) = &options.dirs_to {
+        let prefix = prefix.trim_end_matches('/').to_owned();
+        for (dir, shallow) in manifest.copies() {
+            let skip = skips(&dir, &manifest.inner_checkouts(), shallow, &options.dirs_exclude);
+            let mut sync = Command::new("aws");
+            sync.args(["s3", "sync", "--only-show-errors"]).args(skip);
+            sync.arg(format!("{}/", dir.display()))
+                .arg(format!("{prefix}{}/", dir.display()));
+            self::run(&mut sync).map_err(|e| format!("aws s3 sync {}: {e}", dir.display()))?;
+            lines.push(format!("uploaded {} to {prefix}{}", dir.display(), dir.display()));
+        }
+        manifest.dirs_in = Some(prefix);
+    }
     let json = serde_json::to_string_pretty(&manifest).map_err(io)?;
     std::fs::write(dest.join("manifest.json"), json).map_err(io)?;
     std::fs::write(dest.join("HOWTO.md"), HOWTO).map_err(io)?;
@@ -221,6 +267,59 @@ pub fn export(run_dir: &Path, saved: &SwarmState, dest: &Path) -> Result<Vec<Str
     Ok(lines)
 }
 
+/// Whether `dir` (outside git) holds other agents' directories and whole repos: an agent at the
+/// workspace root, whose directory is everything (7 TB once), not its own work.
+fn is_hub(dir: &Path, plain: &BTreeSet<PathBuf>, mains: &BTreeSet<PathBuf>) -> bool {
+    let holds = |other: &PathBuf| other.as_path() != dir && other.starts_with(dir);
+    plain.iter().any(holds) && mains.iter().any(holds)
+}
+
+impl Manifest {
+    /// Each directory outside git to copy, and whether only its top-level files (a hub).
+    pub fn copies(&self) -> Vec<(PathBuf, bool)> {
+        let whole = self.not_in_git.iter().map(|d| (d.clone(), false));
+        whole.chain(self.hubs.iter().map(|d| (d.clone(), true))).collect()
+    }
+
+    /// The checkouts (worktrees and main ones) import recreates from the bundles, so a copy of a
+    /// directory around them leaves them out.
+    fn inner_checkouts(&self) -> BTreeSet<PathBuf> {
+        let tops = self.agents.iter().filter_map(|a| a.top.clone());
+        tops.chain(self.repos.keys().map(|repo| main_checkout(repo)))
+            .collect()
+    }
+}
+
+/// `aws s3 sync --exclude` globs for copying `dir`: build output, the checkouts inside it, `more`,
+/// and with `shallow` everything below its top level.
+fn skips(dir: &Path, checkouts: &BTreeSet<PathBuf>, shallow: bool, more: &[String]) -> Vec<String> {
+    let mut globs: Vec<String> = [
+        "target/*",
+        "*/target/*",
+        "target-*/*",
+        "*/target-*/*",
+        "node_modules/*",
+        "*/node_modules/*",
+    ]
+    .map(String::from)
+    .into();
+    for top in checkouts {
+        if let Ok(inner) = top.strip_prefix(dir) {
+            if !inner.as_os_str().is_empty() {
+                globs.push(format!("{}/*", inner.display()));
+            }
+        }
+    }
+    if shallow {
+        globs.push("*/*".to_owned());
+    }
+    globs.extend(more.iter().cloned());
+    globs
+        .into_iter()
+        .flat_map(|glob| ["--exclude".to_owned(), glob])
+        .collect()
+}
+
 /// `dirs` without those inside another of them.
 fn outermost(dirs: impl Iterator<Item = PathBuf>) -> Vec<PathBuf> {
     let all: BTreeSet<PathBuf> = dirs.collect();
@@ -243,10 +342,10 @@ pub fn import(src: &Path, state_parent: &Path, from: Option<&str>) -> Result<Vec
         ));
     }
     let mut lines = Vec::new();
-    let tops: BTreeSet<PathBuf> = manifest.agents.iter().filter_map(|a| a.top.clone()).collect();
-    if let Some(host) = from {
-        for dir in &manifest.not_in_git {
-            lines.push(copy_dir(host, dir, &tops)?);
+    let checkouts = manifest.inner_checkouts();
+    if let Some(source) = from.or(manifest.dirs_in.as_deref()) {
+        for (dir, shallow) in manifest.copies() {
+            lines.push(copy_dir(source, &dir, &checkouts, shallow)?);
         }
     }
     for (repo, entry) in &manifest.repos {
@@ -325,45 +424,67 @@ pub fn import(src: &Path, state_parent: &Path, from: Option<&str>) -> Result<Vec
         .arg(src.join("state.tar.gz")))
     .map_err(|e| format!("state: {e}"))?;
     lines.push(format!("state: {}", run_dir.display()));
-    if from.is_none() && !manifest.not_in_git.is_empty() {
+    if from.is_none() && manifest.dirs_in.is_none() && !manifest.copies().is_empty() {
+        let dirs: Vec<String> = manifest
+            .copies()
+            .iter()
+            .map(|(d, _)| d.display().to_string())
+            .collect();
         lines.push(format!(
-            "not copied (no --import-from host): {}",
-            manifest
-                .not_in_git
-                .iter()
-                .map(|d| d.display().to_string())
-                .collect::<Vec<_>>()
-                .join(", ")
+            "not copied (no --import-from host or s3:// prefix): {}",
+            dirs.join(", ")
         ));
     }
     Ok(lines)
 }
 
-/// The rsync excludes for copying `dir`: build output, and the worktrees inside it (recreated
-/// from the bundles, since their `.git` files point into the old clone).
-fn excludes(dir: &Path, tops: &BTreeSet<PathBuf>) -> Vec<String> {
+/// The rsync excludes for copying `dir`: build output, the checkouts inside it (recreated from
+/// the bundles, since their `.git` files point into the old clone), and with `shallow` every
+/// subdirectory.
+fn excludes(dir: &Path, checkouts: &BTreeSet<PathBuf>, shallow: bool) -> Vec<String> {
     let mut list: Vec<String> = ["target/", "target-*/", "node_modules/"]
         .map(|p| format!("--exclude={p}"))
         .into();
-    for top in tops {
+    for top in checkouts {
         if let Ok(inner) = top.strip_prefix(dir) {
             if !inner.as_os_str().is_empty() {
                 list.push(format!("--exclude=/{}/", inner.display()));
             }
         }
     }
+    if shallow {
+        list.push("--exclude=*/".to_owned());
+    }
     list
 }
 
-fn copy_dir(host: &str, dir: &Path, tops: &BTreeSet<PathBuf>) -> Result<String, String> {
+/// Copy `dir` from `source`: an `s3://` prefix it was uploaded under, or the old machine's ssh
+/// host.
+fn copy_dir(
+    source: &str,
+    dir: &Path,
+    checkouts: &BTreeSet<PathBuf>,
+    shallow: bool,
+) -> Result<String, String> {
     std::fs::create_dir_all(dir).map_err(io)?;
-    let mut rsync = Command::new("rsync");
-    rsync.arg("-a").args(excludes(dir, tops));
-    rsync
-        .arg(format!("{host}:{}/", dir.display()))
-        .arg(format!("{}/", dir.display()));
-    run(&mut rsync).map_err(|e| format!("rsync {}: {e}", dir.display()))?;
-    Ok(format!("copied {} from {host}", dir.display()))
+    let mut copy = match source.starts_with("s3://") {
+        true => {
+            let mut sync = Command::new("aws");
+            sync.args(["s3", "sync", "--only-show-errors"])
+                .args(skips(dir, checkouts, shallow, &[]));
+            sync.arg(format!("{source}{}/", dir.display()));
+            sync
+        }
+        false => {
+            let mut rsync = Command::new("rsync");
+            rsync.arg("-a").args(excludes(dir, checkouts, shallow));
+            rsync.arg(format!("{source}:{}/", dir.display()));
+            rsync
+        }
+    };
+    copy.arg(format!("{}/", dir.display()));
+    run(&mut copy).map_err(|e| format!("copying {}: {e}", dir.display()))?;
+    Ok(format!("copied {} from {source}", dir.display()))
 }
 
 /// Where `repo` (a shared git dir) is checked out: its parent for `<dir>/.git`.
@@ -579,9 +700,9 @@ mod tests {
         .unwrap();
         let dest = root.path().join("export");
 
-        let lines = export(&run, &saved, &dest).unwrap();
+        let lines = export(&run, &saved, &dest, &ExportOptions::default()).unwrap();
         assert!(
-            export(&run, &saved, &dest).is_err(),
+            export(&run, &saved, &dest, &ExportOptions::default()).is_err(),
             "a non-empty destination is refused"
         );
         let manifest: Manifest =
@@ -620,10 +741,18 @@ mod tests {
     fn copying_a_directory_skips_build_output_and_the_worktrees_inside_it() {
         let dir = Path::new("/w/target-dir");
         let tops = BTreeSet::from([dir.join("a94-pinch"), PathBuf::from("/w/repo")]);
-        let list = excludes(dir, &tops);
+        let list = excludes(dir, &tops, false);
         assert!(list.contains(&"--exclude=target/".to_owned()));
         assert!(list.contains(&"--exclude=/a94-pinch/".to_owned()), "{list:?}");
         assert_eq!(list.len(), 4);
+        assert!(excludes(dir, &tops, true).contains(&"--exclude=*/".to_owned()));
+        let globs = skips(dir, &tops, true, &["*/corpus/*".to_owned()]);
+        for glob in ["*/target/*", "a94-pinch/*", "*/*", "*/corpus/*"] {
+            assert!(
+                globs.windows(2).any(|w| w[0] == "--exclude" && w[1] == glob),
+                "{glob}: {globs:?}"
+            );
+        }
         let nested = outermost(
             [
                 PathBuf::from("/w/t/x"),
@@ -633,5 +762,23 @@ mod tests {
             .into_iter(),
         );
         assert_eq!(nested, vec![PathBuf::from("/w/t"), PathBuf::from("/w/u")]);
+    }
+
+    /// An agent at the workspace root holds the other agents' directories and whole repos: it
+    /// is a hub (top-level files only), not a directory to copy whole.
+    #[test]
+    fn a_directory_around_other_agents_and_repos_is_a_hub() {
+        let plain = BTreeSet::from([
+            PathBuf::from("/w"),
+            PathBuf::from("/w/t"),
+            PathBuf::from("/w/t/x"),
+        ]);
+        let mains = BTreeSet::from([PathBuf::from("/w/repo")]);
+        assert!(is_hub(Path::new("/w"), &plain, &mains));
+        assert!(
+            !is_hub(Path::new("/w/t"), &plain, &mains),
+            "holds agents but no repo"
+        );
+        assert!(!is_hub(Path::new("/w/t/x"), &plain, &mains));
     }
 }
