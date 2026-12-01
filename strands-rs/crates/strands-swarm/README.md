@@ -251,6 +251,10 @@ STRANDS_SWARM_AWS_PROFILE=swarm STRANDS_SWARM_AWS_CONFIG_FILE=~/.config/strands-
   `ops/product/STATE.md` ("Running work", one entry per live agent with its task, checkout and
   last report), one `ops/product/memory/swarm-*.md` rule per memory line with its `MEMORY.md`
   index, and `issues.jsonl` with `file-issues.sh` (one issue per live root task).
+  And `claude-code/`: each live agent's conversation as a Claude Code session file
+  (`projects/<dir>/<session>.jsonl`, text, tool calls and results; reasoning and images left
+  out), which import copies into `~/.claude/projects/`; `SESSIONS.md` lists
+  `cd <dir> && claude --resume <session>` per agent.
 - **Expired credentials.** A model call that fails because the provider's credentials cannot be
   loaded (an SSO or Midway session ran out, so `credential_process` exits 1) waits a minute and
   retries, until they load or the agent is cancelled, instead of failing the turn; the user gets

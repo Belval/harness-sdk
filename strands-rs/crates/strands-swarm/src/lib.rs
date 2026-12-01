@@ -16,6 +16,7 @@ pub mod aging;
 pub mod call_inputs;
 pub mod catalog;
 pub mod claims;
+pub mod claude_code;
 pub mod commit_rule;
 pub mod compaction;
 pub mod cost;

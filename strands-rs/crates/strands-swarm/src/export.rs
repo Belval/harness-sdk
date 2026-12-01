@@ -9,6 +9,8 @@
 //! - `repos/<n>.bundle`: every branch of each repo the agents use, so import can clone it.
 //! - `worktrees/<agent>.patch` and `<agent>-untracked.tar.gz`: uncommitted work.
 //! - `memory.md`: the user's memory (`remember`), which lives outside the run's directory.
+//! - `claude-code/`: each live agent's conversation as a Claude Code session
+//!   ([`crate::claude_code`]), resumable with `claude --resume`.
 //! - `rustfactory/`: the live work and rules in a rustfactory product's layout
 //!   ([`crate::rustfactory`]).
 //!
@@ -184,6 +186,22 @@ pub fn export(run_dir: &Path, saved: &SwarmState, dest: &Path) -> Result<Vec<Str
     let line = crate::rustfactory::write(&rf, &manifest.run, saved, &manifest.agents, &journal, &memory)
         .map_err(|e| format!("rustfactory: {e}"))?;
     lines.push(line);
+    let agents: Vec<(String, String, PathBuf)> = (manifest.agents.iter())
+        .map(|a| {
+            (
+                a.id.clone(),
+                a.name.clone().unwrap_or_else(|| a.id.clone()),
+                a.dir.clone(),
+            )
+        })
+        .collect();
+    let sessions = crate::claude_code::write(&dest.join("claude-code"), run_dir, &agents)
+        .map_err(|e| format!("claude-code: {e}"))?;
+    lines.push(format!(
+        "claude-code: {} sessions ({} messages); claude-code/SESSIONS.md says how to resume each",
+        sessions.len(),
+        sessions.iter().map(|s| s.messages).sum::<usize>()
+    ));
     lines.push(format!(
         "{} live agents, {} repos; outside git (import copies them with --import-from): {}",
         manifest.agents.len(),
@@ -278,6 +296,21 @@ pub fn import(src: &Path, state_parent: &Path, from: Option<&str>) -> Result<Vec
             }
             false => {}
         }
+    }
+    let sessions = src.join("claude-code/projects");
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    if let (true, Some(home)) = (sessions.is_dir(), home) {
+        let projects = home.join(".claude/projects");
+        std::fs::create_dir_all(&projects).map_err(io)?;
+        // `/.` copies the contents; `-n` keeps any session of the same name already there.
+        let mut cp = Command::new("cp");
+        cp.arg("-rn").arg(sessions.join(".")).arg(&projects);
+        run(&mut cp).map_err(|e| format!("claude-code sessions: {e}"))?;
+        lines.push(format!(
+            "claude-code: sessions in {}; {} says how to resume each",
+            projects.display(),
+            src.join("claude-code/SESSIONS.md").display()
+        ));
     }
     std::fs::create_dir_all(state_parent).map_err(io)?;
     run(Command::new("tar")
