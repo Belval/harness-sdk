@@ -41,6 +41,7 @@ pub mod reserve;
 pub mod resume;
 pub mod retry;
 pub mod runtime;
+pub mod rustfactory;
 pub mod schedule;
 pub mod selftest;
 pub mod shell_text;

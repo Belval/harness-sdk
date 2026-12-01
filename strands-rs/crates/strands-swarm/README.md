@@ -246,6 +246,11 @@ STRANDS_SWARM_AWS_PROFILE=swarm STRANDS_SWARM_AWS_CONFIG_FILE=~/.config/strands-
   work, rsyncs the agents' directories outside git from the old host (build output skipped),
   restores the state and resumes the run. Underneath: `strands-swarm --export DIR --run NAME` and
   `--import DIR [--import-from HOST]`.
+  The export also holds the user's memory file, and a `rustfactory/` folder with the live work in
+  a [rustfactory](https://github.com/pedram-aws/rustfactory) product's layout:
+  `ops/product/STATE.md` ("Running work", one entry per live agent with its task, checkout and
+  last report), one `ops/product/memory/swarm-*.md` rule per memory line with its `MEMORY.md`
+  index, and `issues.jsonl` with `file-issues.sh` (one issue per live root task).
 - **Expired credentials.** A model call that fails because the provider's credentials cannot be
   loaded (an SSO or Midway session ran out, so `credential_process` exits 1) waits a minute and
   retries, until they load or the agent is cancelled, instead of failing the turn; the user gets

@@ -8,6 +8,9 @@
 //!   each repo's remotes.
 //! - `repos/<n>.bundle`: every branch of each repo the agents use, so import can clone it.
 //! - `worktrees/<agent>.patch` and `<agent>-untracked.tar.gz`: uncommitted work.
+//! - `memory.md`: the user's memory (`remember`), which lives outside the run's directory.
+//! - `rustfactory/`: the live work and rules in a rustfactory product's layout
+//!   ([`crate::rustfactory`]).
 //!
 //! Agents keep absolute paths, so the new machine needs the same user and directory layout.
 //! Working directories outside git can be any size (a terabyte here): import copies them from the
@@ -171,6 +174,16 @@ pub fn export(run_dir: &Path, saved: &SwarmState, dest: &Path) -> Result<Vec<Str
     };
     let json = serde_json::to_string_pretty(&manifest).map_err(io)?;
     std::fs::write(dest.join("manifest.json"), json).map_err(io)?;
+    // The user's memory lives outside the run's directory, in the config home.
+    let memory = crate::memory::Memory::default_path()
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .unwrap_or_default();
+    std::fs::write(dest.join("memory.md"), &memory).map_err(io)?;
+    let journal = std::fs::read_to_string(run_dir.join("journal.jsonl")).unwrap_or_default();
+    let rf = dest.join("rustfactory");
+    let line = crate::rustfactory::write(&rf, &manifest.run, saved, &manifest.agents, &journal, &memory)
+        .map_err(|e| format!("rustfactory: {e}"))?;
+    lines.push(line);
     lines.push(format!(
         "{} live agents, {} repos; outside git (import copies them with --import-from): {}",
         manifest.agents.len(),
@@ -245,6 +258,25 @@ pub fn import(src: &Path, state_parent: &Path, from: Option<&str>) -> Result<Vec
             };
             done.map_err(|e| format!("{}: restoring {file}: {e}", agent.id))?;
             lines.push(format!("{}: restored {file}", agent.id));
+        }
+    }
+    let memory = src.join("memory.md");
+    if let (Some(path), Ok(text)) = (
+        crate::memory::Memory::default_path(),
+        std::fs::read_to_string(&memory),
+    ) {
+        match path.exists() {
+            true => lines.push(format!(
+                "memory: {} kept; the old machine's is {}",
+                path.display(),
+                memory.display()
+            )),
+            false if !text.is_empty() => {
+                std::fs::create_dir_all(path.parent().unwrap_or(Path::new("."))).map_err(io)?;
+                std::fs::write(&path, text).map_err(io)?;
+                lines.push(format!("memory: {}", path.display()));
+            }
+            false => {}
         }
     }
     std::fs::create_dir_all(state_parent).map_err(io)?;
