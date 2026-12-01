@@ -238,7 +238,9 @@ STRANDS_SWARM_AWS_PROFILE=swarm STRANDS_SWARM_AWS_CONFIG_FILE=~/.config/strands-
   which a real `/stop` keeps. An agent
   that had finished its turn rests until its next message; a goal agent whose turn failed
   retries.
-- **Moving machines.** `swarmctl export <run> [file]` stops the run and writes it to one file:
+- **Moving machines.** `swarmctl export <run> [file]` writes the run to one file while it keeps
+  running (`--stop` stops it first, for an exact snapshot; the binary that exported it travels
+  with it and runs it after import):
   its state (with the binary), a manifest of each live agent's directory, repo, branch and HEAD,
   a `git bundle` of every branch of each repo the agents use, and each dirty worktree's diff and
   untracked files. `swarmctl import <file> [old-host]` on the new machine (same user and paths:

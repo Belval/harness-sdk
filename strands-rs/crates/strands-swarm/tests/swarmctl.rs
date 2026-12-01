@@ -698,7 +698,7 @@ fn restart_resumes_a_stopped_run_and_stop_tells_clients_they_are_detached() {
     );
 }
 
-/// `swarmctl export` then `swarmctl import` on a "new machine" (another state home, the repo
+/// `swarmctl export` of a running run, then `swarmctl import` on a "new machine" (another state home, the repo
 /// gone): the run, its repo and the agent's uncommitted work come back, and the run is resumed.
 #[test]
 fn a_run_exported_with_swarmctl_is_imported_and_resumed_with_its_repo() {
@@ -716,11 +716,11 @@ fn a_run_exported_with_swarmctl_is_imported_and_resumed_with_its_repo() {
         "mkdir repo && cd repo && git init -q -b main && echo x > f && git add f \
         && git -c user.email=a@b -c user.name=a commit -q -m one && echo y >> f",
     );
-    // A fake tmux: no session runs, and a new one is only recorded.
+    // A fake tmux: a session runs while `$FAKE_RUNNING` is set, and a new one is only recorded.
     let shims = tmp.path().join("shims");
     std::fs::create_dir_all(&shims).unwrap();
     let tmux = format!(
-        "#!/bin/sh\n[ \"$1\" = has-session ] && exit 1\necho \"$@\" >> '{}/tmux.calls'\n",
+        "#!/bin/sh\n[ \"$1\" = has-session ] && {{ [ -n \"$FAKE_RUNNING\" ]; exit $?; }}\necho \"$@\" >> '{}/tmux.calls'\n",
         tmp.path().display()
     );
     std::fs::write(shims.join("tmux"), tmux).unwrap();
@@ -735,23 +735,36 @@ fn a_run_exported_with_swarmctl_is_imported_and_resumed_with_its_repo() {
         "agents": [{"id": "a1", "parent": "user", "cwd": repo, "task": "t", "status": "idle", "mailbox": []}],
     });
     std::fs::write(old.join("swarm.json"), state.to_string()).unwrap();
-    let swarmctl = |home: &str, args: &[&str]| {
+    let swarmctl = |home: &str, args: &[&str], running: bool| {
         let output = std::process::Command::new("bash")
             .arg(SCRIPT)
             .args(args)
             .current_dir(tmp.path())
             .env("XDG_STATE_HOME", tmp.path().join(home))
             .env("PATH", &path)
+            .env("FAKE_RUNNING", if running { "1" } else { "" })
             .output()
             .unwrap();
         assert!(output.status.success(), "{output:?}");
         String::from_utf8_lossy(&output.stdout).into_owned()
     };
 
-    let exported = swarmctl("old-state", &["export", "r1"]);
-    assert!(exported.contains("swarmctl import"), "{exported}");
+    // The run keeps going while it is exported: nothing stops it.
+    let exported = swarmctl("old-state", &["export", "r1"], true);
+    assert!(
+        exported.contains("swarmctl import") && exported.contains("still running here"),
+        "{exported}"
+    );
+    assert!(
+        !tmp.path().join("tmux.calls").exists(),
+        "export touched the session"
+    );
     std::fs::remove_dir_all(&repo).unwrap();
-    let imported = swarmctl("new-state", &["import", "r1.export.tar"]);
+    let imported = swarmctl("new-state", &["import", "r1.export.tar"], false);
+    assert!(
+        tmp.path().join("new-state/strands-swarm/r1/bin/current").exists(),
+        "{imported}"
+    );
 
     assert!(
         tmp.path().join("new-state/strands-swarm/r1/swarm.json").exists(),

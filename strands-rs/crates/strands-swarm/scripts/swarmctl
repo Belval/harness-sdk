@@ -37,9 +37,10 @@ usage:
   swarmctl attach <run>                                  open the TUI (detach with C-b d)
   swarmctl status                                        list runs
   swarmctl boot <run> | unboot <run>                     resume <run> after every reboot (crontab @reboot)
-  swarmctl export <run> [file]                           stop <run> and write it, with its repos, worktrees and
-                                                         uncommitted work, to one file (default ./<run>.export.tar);
-                                                         SWARMCTL_BINARY=<newer binary> moves it with that one
+  swarmctl export <run> [file] [--stop]                  write <run>, with its repos, worktrees and uncommitted work,
+                                                         to one file (default ./<run>.export.tar) while it keeps
+                                                         running (--stop: stop it first); SWARMCTL_BINARY=<newer
+                                                         binary> exports with that one and runs it after import
   swarmctl import <file> [old-host]                      on the new machine (same user and paths): restore all of
                                                          it, rsync the agents' non-git directories from old-host
                                                          (ssh; build output skipped), then resume the run
@@ -272,28 +273,29 @@ do_restart() {
 }
 
 export_run() {
-  local run="$1" dir; dir="$(run_dir "$run")"
-  local file; file="$(readlink -f "${2:-$PWD/$run.export.tar}")"
+  local stop_first=0 args=()
+  for arg in "$@"; do [[ "$arg" == --stop ]] && stop_first=1 || args+=("$arg"); done
+  local run="${args[0]}" dir; dir="$(run_dir "$run")"
+  local file; file="$(readlink -f "${args[1]:-$PWD/$run.export.tar}")"
   [[ -e "$file" ]] && die "$file exists"
-  # A run left running would go on changing what was just copied, and would run twice once
-  # imported.
-  running "$run" && stop "$run"
-  # SWARMCTL_BINARY: a newer binary to move the run with (installed as on `start`, the old one
-  # kept for a rollback), e.g. when the run's own predates --export.
-  if [[ -n "${SWARMCTL_BINARY:-}" ]]; then
-    [[ -x "$SWARMCTL_BINARY" ]] || die "$SWARMCTL_BINARY is not executable"
-    install -m 755 "$SWARMCTL_BINARY" "$dir/bin/current.new"
-    [[ -f "$dir/bin/current" ]] && mv -f "$dir/bin/current" "$dir/bin/previous"
-    mv "$dir/bin/current.new" "$dir/bin/current"
-  fi
-  [[ -x "$dir/bin/current" ]] || die "no binary for run $run"
-  "$dir/bin/current" --help | grep -q -- --export \
-    || die "the run's binary predates --export: set SWARMCTL_BINARY to a newer strands-swarm"
+  # By default the run keeps going: the export reads it live (an agent mid-turn is saved as of
+  # its last step). --stop stops it first, for an exact snapshot.
+  (( stop_first )) && running "$run" && stop "$run"
+  # SWARMCTL_BINARY: a newer binary to export with, when the run's own predates --export. It
+  # is not installed here; it travels in the export and becomes the run's binary on import.
+  local binary="${SWARMCTL_BINARY:-$dir/bin/current}"
+  [[ -x "$binary" ]] || die "no binary $binary"
+  "$binary" --help | grep -q -- --export \
+    || die "$binary predates --export: set SWARMCTL_BINARY to a newer strands-swarm"
   local tmp; tmp="$(mktemp -d "$(dirname "$file")/.export.XXXX")"
   trap 'rm -rf "$tmp"' RETURN
-  "$dir/bin/current" --run "$run" --export "$tmp/$run.export"
+  "$binary" --run "$run" --export "$tmp/$run.export"
+  install -m 755 "$binary" "$tmp/$run.export/strands-swarm"
   tar -C "$tmp" -cf "$file" "$run.export"
-  echo "exported to $file ($(du -h "$file" | cut -f1)); run $run is stopped here"
+  echo "exported to $file ($(du -h "$file" | cut -f1))"
+  if running "$run"; then
+    echo "run $run is still running here: stop it (swarmctl stop $run) once the new machine runs it"
+  fi
   echo "on the new machine: swarmctl import $file $(hostname -f)"
 }
 import_run() {
@@ -304,9 +306,19 @@ import_run() {
   tar -C "$tmp" -xf "$file"
   local src; src="$(echo "$tmp"/*.export)"
   local run; run="$(basename "$src" .export)"
-  # The binary the run used travels in its state.
-  tar -C "$tmp" -xzf "$src/state.tar.gz" "$run/bin/current"
-  "$tmp/$run/bin/current" --import "$src" ${host:+--import-from "$host"}
+  local binary="$src/strands-swarm"
+  if [[ ! -x "$binary" ]]; then
+    # An export from before the binary travelled beside it: the run's own, in its state.
+    tar -C "$tmp" -xzf "$src/state.tar.gz" "$run/bin/current"
+    binary="$tmp/$run/bin/current"
+  fi
+  "$binary" --import "$src" ${host:+--import-from "$host"}
+  # The binary that exported the run runs it here (the run's old one kept for a rollback).
+  local dir; dir="$(run_dir "$run")"
+  if ! cmp -s "$binary" "$dir/bin/current"; then
+    [[ -f "$dir/bin/current" ]] && mv -f "$dir/bin/current" "$dir/bin/previous"
+    install -m 755 "$binary" "$dir/bin/current"
+  fi
   resume "$run"
 }
 
