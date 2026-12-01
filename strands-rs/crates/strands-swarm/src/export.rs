@@ -8,6 +8,7 @@
 //!   each repo's remotes.
 //! - `repos/<n>.bundle`: every branch of each repo the agents use, so import can clone it.
 //! - `worktrees/<agent>.patch` and `<agent>-untracked.tar.gz`: uncommitted work.
+//! - `HOWTO.md`: how to bring the agents back ([`HOWTO`]).
 //! - `memory.md`: the user's memory (`remember`), which lives outside the run's directory.
 //! - `claude-code/`: each live agent's conversation as a Claude Code session
 //!   ([`crate::claude_code`]), resumable with `claude --resume`.
@@ -80,6 +81,9 @@ pub struct Manifest {
     /// Working directories outside git, outermost only.
     pub not_in_git: Vec<PathBuf>,
 }
+
+/// How to bring the agents back, in every export (`docs/moving.md`).
+const HOWTO: &str = include_str!("../docs/moving.md");
 
 fn io(error: impl std::fmt::Display) -> String {
     error.to_string()
@@ -176,6 +180,7 @@ pub fn export(run_dir: &Path, saved: &SwarmState, dest: &Path) -> Result<Vec<Str
     };
     let json = serde_json::to_string_pretty(&manifest).map_err(io)?;
     std::fs::write(dest.join("manifest.json"), json).map_err(io)?;
+    std::fs::write(dest.join("HOWTO.md"), HOWTO).map_err(io)?;
     // The user's memory lives outside the run's directory, in the config home.
     let memory = crate::memory::Memory::default_path()
         .and_then(|path| std::fs::read_to_string(path).ok())
