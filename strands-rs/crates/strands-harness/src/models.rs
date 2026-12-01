@@ -57,6 +57,10 @@ const OPENAI_LEVELS: &[&str] = &["minimal", "low", "medium", "high", "xhigh", "n
 const BEDROCK_GPT_LEVELS: &[&str] = &["none", "low", "medium", "high", "xhigh", "max"];
 /// GPT-6 Astra's levels on Bedrock and Mantle alike: both reject `none` and `minimal`.
 const ASTRA_LEVELS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+/// Amazon Ergo's levels on Bedrock (`reasoning.effort`; it rejects `none` and `minimal`).
+const ERGO_LEVELS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+/// Ergo's output limit is 131,072 tokens; the same 128k the Claude models get.
+const ERGO_MAX_TOKENS: i32 = 128_000;
 const BEDROCK_GPT_OSS_LEVELS: &[&str] = &["low", "medium", "high"];
 const BEDROCK_QWEN_LEVELS: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh", "max"];
 const BEDROCK_XAI_LEVELS: &[&str] = &["low", "medium", "high", "xhigh"];
@@ -414,6 +418,9 @@ fn bedrock_levels(id: &str) -> &'static [&'static str] {
     if is_astra(family) {
         return ASTRA_LEVELS;
     }
+    if is_ergo(family) {
+        return ERGO_LEVELS;
+    }
     if family.starts_with("openai.gpt-5.6-") {
         return BEDROCK_GPT_LEVELS;
     }
@@ -427,6 +434,11 @@ fn bedrock_levels(id: &str) -> &'static [&'static str] {
         return BEDROCK_XAI_LEVELS;
     }
     NO_THINKING_LEVELS
+}
+
+/// An Amazon Ergo model id, without its cross-region prefix.
+fn is_ergo(family: &str) -> bool {
+    family.starts_with("amazon.ergo-")
 }
 
 /// A GPT-6 or GPT-6.2 Astra model id, without its cross-region prefix.
@@ -451,7 +463,7 @@ fn bedrock_thinking(id: &str, effort: Option<&str>) -> Option<JsonValue> {
             claude_max_tokens(id).unwrap_or(ANTHROPIC_MAX_TOKENS),
         ));
     }
-    if family.starts_with("openai.gpt-5.6-") || is_astra(family) {
+    if family.starts_with("openai.gpt-5.6-") || is_astra(family) || is_ergo(family) {
         return Some(json!({ "reasoning": { "effort": effort } }));
     }
     if family.starts_with("openai.gpt-oss-") || family.starts_with("qwen.") || family.starts_with("xai.") {
@@ -568,7 +580,8 @@ struct Resolved<'a> {
 fn bedrock_config(name: &str, effort: Option<&str>, caching: bool) -> BedrockModelConfig {
     BedrockModelConfig {
         model_id: Some(name.to_string()),
-        max_tokens: claude_max_tokens(name),
+        max_tokens: claude_max_tokens(name)
+            .or_else(|| is_ergo(bedrock_family(name)).then_some(ERGO_MAX_TOKENS)),
         cache_config: caching.then(|| CacheConfig {
             strategy: Some(CacheStrategy::Auto),
             ..CacheConfig::default()
@@ -1250,6 +1263,33 @@ mod tests {
                     .to_string()
                     .contains("Supported levels: low, medium, high, xhigh, max (or 'auto', 'off')."),
                 "{error}"
+            );
+        }
+    }
+
+    /// Bedrock validates Ergo's `reasoning.effort` and rejects `none` and `minimal`.
+    #[test]
+    fn resolves_ergo_effort_and_output_limit() {
+        for id in ["amazon.ergo-1.0", "global.amazon.ergo-1.0", "us.amazon.ergo-1.0"] {
+            let spec = format!("bedrock/{id}");
+            for (effort, level) in [(Effort::Auto, "high"), (Effort::Low, "low"), (Effort::Max, "max")] {
+                let config = resolve(&spec, effort).expect("resolves");
+                assert_eq!(
+                    fields(&config),
+                    Some(json!({ "reasoning": { "effort": level } })),
+                    "{id}"
+                );
+            }
+            assert_eq!(
+                fields(&resolve(&spec, Effort::Off).expect("resolves")),
+                None,
+                "{id}"
+            );
+            assert!(resolve(&spec, Effort::Minimal).is_err(), "{id}");
+            assert_eq!(
+                resolve(&spec, Effort::Auto).expect("resolves").max_tokens,
+                Some(128_000),
+                "{id}"
             );
         }
     }

@@ -33,8 +33,10 @@ pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_millis(120_000);
 const MODELS_INCLUDE_STATUS: &[&str] = &["anthropic.claude"];
 /// Model id fragments that support Anthropic-style prompt caching.
 const MODELS_SUPPORTING_ANTHROPIC_CACHING: &[&str] = &["anthropic", "claude"];
-/// Model id fragment of the models that cache prompt prefixes on their own (OpenAI's). Rust-only.
-const MODELS_CACHING_IMPLICITLY: &str = "openai.";
+/// Model id fragments of the models that cache prompt prefixes on their own: OpenAI's, and
+/// Amazon's Ergo (which rejects a `cachePoint` anywhere but the system prompt, and writes and
+/// reads its cache without one). Rust-only.
+const MODELS_CACHING_IMPLICITLY: &[&str] = &["openai.", "amazon.ergo-"];
 /// Provider messages that mean "the prompt did not fit the context window".
 const BEDROCK_CONTEXT_WINDOW_OVERFLOW_MESSAGES: &[&str] = &[
     "Input is too long for requested model",

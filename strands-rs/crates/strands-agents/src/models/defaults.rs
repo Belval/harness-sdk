@@ -134,6 +134,8 @@ const CONTEXT_WINDOW_LIMITS: &[(&str, u64)] = &[
     ("amazon.nova-lite-v1:0", 300_000),
     ("amazon.nova-micro-v1:0", 128_000),
     ("amazon.nova-premier-v1:0", 1_000_000),
+    // Probed on Bedrock, 2026-12-01: 1,008,151 input tokens were accepted, ~1.1M rejected.
+    ("amazon.ergo-1.0", 1_000_000),
     ("amazon.nova-2-lite-v1:0", 1_000_000),
     ("amazon.nova-2-pro-preview-20251202-v1:0", 1_000_000),
     // Bedrock Z.AI
@@ -227,6 +229,10 @@ mod tests {
         );
         assert_eq!(get_context_window_limit("amazon.nova-pro-v1:0"), Some(300_000));
         assert_eq!(get_context_window_limit("amazon.nova-micro-v1:0"), Some(128_000));
+        assert_eq!(
+            get_context_window_limit("global.amazon.ergo-1.0"),
+            Some(1_000_000)
+        );
         assert_eq!(get_context_window_limit("gpt-6-astra"), Some(1_050_000));
         assert_eq!(get_context_window_limit("openai.gpt-6-astra"), Some(1_050_000));
         assert_eq!(get_context_window_limit("us.openai.gpt-6-astra"), Some(1_050_000));

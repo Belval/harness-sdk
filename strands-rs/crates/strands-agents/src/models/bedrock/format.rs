@@ -308,7 +308,7 @@ pub(crate) fn caches_implicitly(config: &BedrockModelConfig) -> bool {
     config
         .model_id
         .as_deref()
-        .is_some_and(|model_id| model_id.contains(MODELS_CACHING_IMPLICITLY))
+        .is_some_and(|model_id| MODELS_CACHING_IMPLICITLY.iter().any(|m| model_id.contains(m)))
 }
 
 /// `fields` plus `prompt_cache_key` for a model that [`caches_implicitly`] with a cache config:
@@ -1744,6 +1744,23 @@ mod tests {
             request.additional_model_response_field_paths.as_deref(),
             Some(["/stop_reason".to_owned()].as_slice())
         );
+    }
+
+    #[test]
+    fn ergo_caches_on_its_own_so_it_gets_no_cache_points() {
+        // Bedrock rejects a cachePoint in Ergo's messages or tools ("This model doesn't support
+        // the cachePoint field") and caches the prefix without one.
+        let mut config = BedrockModelConfig::new("global.amazon.ergo-1.0");
+        config.cache_config = Some(CacheConfig::default());
+        assert!(caches_implicitly(&config));
+        assert!(!should_enable_caching(&config));
+        let request = format(
+            &config,
+            &[user(vec![ContentBlock::text("hi")])],
+            &StreamOptions::default(),
+        );
+        let sent = format!("{:?}{:?}", request.system, request.messages);
+        assert!(!sent.contains("CachePoint"), "{sent}");
     }
 
     #[test]
