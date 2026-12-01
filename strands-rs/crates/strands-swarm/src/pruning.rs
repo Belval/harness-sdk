@@ -70,6 +70,23 @@ fn is_restart_notice(message: &Message) -> bool {
     matches!(message.content.first(), Some(ContentBlock::Text(text)) if text.starts_with(NOTICE_PREFIX))
 }
 
+/// Drop every reasoning block from `messages`, for an agent switched to another model:
+/// a signature is only valid for the model that wrote it, and others reject the request
+/// (Amazon Ergo answers "The provided request is not valid" to Claude's). An assistant message
+/// left empty keeps a note. Returns how many blocks went.
+pub fn drop_all_reasoning(messages: &mut [Message]) -> usize {
+    let mut dropped = 0;
+    for message in messages.iter_mut().filter(|m| m.role == Role::Assistant) {
+        let before = message.content.len();
+        message.content.retain(|block| !is_reasoning(block));
+        dropped += before - message.content.len();
+        if message.content.is_empty() && before > 0 {
+            message.content.push(ContentBlock::text(REASONING_DROPPED));
+        }
+    }
+    dropped
+}
+
 fn is_reasoning(block: &ContentBlock) -> bool {
     matches!(block, ContentBlock::Reasoning(_))
 }
@@ -580,6 +597,21 @@ mod tests {
 
     fn assistant(blocks: Vec<ContentBlock>) -> Message {
         Message::new(Role::Assistant, blocks)
+    }
+
+    #[test]
+    fn a_model_switch_drops_every_reasoning_block_and_keeps_messages_valid() {
+        let mut messages = vec![
+            Message::user("go"),
+            assistant(vec![thinking("a"), ContentBlock::text("one")]),
+            Message::user("more"),
+            assistant(vec![thinking("b")]),
+        ];
+        assert_eq!(drop_all_reasoning(&mut messages), 2);
+        assert!(!messages.iter().any(has_reasoning));
+        assert_eq!(messages[1].content, vec![ContentBlock::text("one")]);
+        assert_eq!(messages[3].content, vec![ContentBlock::text(REASONING_DROPPED)]);
+        assert_eq!(drop_all_reasoning(&mut messages), 0);
     }
 
     fn tool_call(id: &str) -> ContentBlock {

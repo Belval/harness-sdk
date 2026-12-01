@@ -1247,7 +1247,14 @@ impl Swarm {
         let resolved = resolver(model.clone())
             .await
             .map_err(|error| Error::other(format!("Cannot switch {id} to {wanted}: {error}")))?;
+        let before = agent.model().model_id();
         agent.set_model(resolved);
+        if before != agent.model().model_id() {
+            let dropped = agent.with_messages(|messages| crate::pruning::drop_all_reasoning(messages));
+            if dropped > 0 {
+                tracing::info!(agent = %id, dropped, "dropped the previous model's reasoning");
+            }
+        }
         *node.model.lock() = model;
         self.persist();
         Ok(self.emit_model(&node))
