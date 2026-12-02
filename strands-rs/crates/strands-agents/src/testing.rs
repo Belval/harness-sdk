@@ -300,18 +300,19 @@ impl FakeBinary {
         ))
     }
 
-    /// A binary that runs `body` as a `sh` script.
+    /// A binary that runs `body` as a `sh` script. Written by a child `sh`: a write descriptor
+    /// held by this multi-threaded test process would leak into children other tests fork
+    /// concurrently, and running the script would then fail with "Text file busy".
     pub fn script(body: &str) -> Self {
         let dir = std::env::temp_dir().join(format!("strands-fake-binary-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("fake binary dir");
-        let path = dir.join("fake");
-        std::fs::write(&path, format!("#!/bin/sh\n{body}")).expect("write fake binary");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
-                .expect("chmod fake binary");
-        }
+        let status = std::process::Command::new("sh")
+            .args(["-c", "printf '%s' \"$1\" > \"$2\" && chmod 755 \"$2\"", "sh"])
+            .arg(format!("#!/bin/sh\n{body}"))
+            .arg(dir.join("fake"))
+            .status()
+            .expect("run sh to write the fake binary");
+        assert!(status.success(), "write fake binary: {status}");
         Self { dir }
     }
 
