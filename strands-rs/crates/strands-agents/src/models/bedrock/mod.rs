@@ -45,6 +45,14 @@ const BEDROCK_CONTEXT_WINDOW_OVERFLOW_MESSAGES: &[&str] = &[
     "prompt is too long",
 ];
 
+/// Model id fragments of the models that report an overflowing prompt only as a generic
+/// validation error: Amazon's Ergo says "The provided request is not valid". Rust-only.
+const MODELS_WITH_GENERIC_OVERFLOW: &[&str] = &["amazon.ergo-"];
+const GENERIC_INVALID_REQUEST: &str = "The provided request is not valid";
+/// Share of the context window above which such a generic error is taken for an overflow. The
+/// character heuristic undercounts code and JSON, so the bar sits well below the full window.
+const GENERIC_OVERFLOW_SHARE: f64 = 0.7;
+
 const DEFAULT_REDACT_INPUT_MESSAGE: &str = "[User input redacted.]";
 const DEFAULT_REDACT_OUTPUT_MESSAGE: &str = "[Assistant output redacted.]";
 
@@ -483,6 +491,35 @@ impl BedrockModel {
         &self.client
     }
 
+    /// Map a failed `send`, telling a generic overflow apart for the models that need it.
+    fn map_send_error<E>(
+        &self,
+        error: aws_sdk_bedrockruntime::error::SdkError<E, HttpResponse>,
+        config: &BedrockModelConfig,
+        messages: &[Message],
+        options: &StreamOptions,
+    ) -> Error
+    where
+        E: std::error::Error + ProvideErrorMetadata + Send + Sync + 'static,
+    {
+        let model_id = self.model_id_or_default(config);
+        let limit = config
+            .context_window_limit
+            .or_else(|| get_context_window_limit(&model_id));
+        generic_overflow(
+            map_sdk_error(error, self.region().as_deref()),
+            &model_id,
+            limit,
+            || {
+                let count = CountTokensOptions {
+                    system_prompt: options.system_prompt.clone(),
+                    tool_specs: options.tool_specs.clone(),
+                };
+                estimate_tokens_heuristic(messages, &count)
+            },
+        )
+    }
+
     fn model_id_or_default(&self, config: &BedrockModelConfig) -> String {
         config
             .model_id
@@ -617,6 +654,34 @@ fn flatten_error_message(error: &(impl std::error::Error + ProvideErrorMetadata)
     parts.join(": ")
 }
 
+/// Reclassify a generic validation error as a context overflow for the models that give no
+/// better signal, when the estimated prompt fills most of the window, so context reduction
+/// runs instead of the turn failing. `estimate` runs only on that error path.
+fn generic_overflow(
+    error: Error,
+    model_id: &str,
+    limit: Option<u64>,
+    estimate: impl FnOnce() -> u64,
+) -> Error {
+    let Error::Model { message, .. } = &error else {
+        return error;
+    };
+    let (Some(limit), true) = (
+        limit,
+        message.contains(GENERIC_INVALID_REQUEST)
+            && MODELS_WITH_GENERIC_OVERFLOW.iter().any(|m| model_id.contains(m)),
+    ) else {
+        return error;
+    };
+    let tokens = estimate();
+    if (tokens as f64) < limit as f64 * GENERIC_OVERFLOW_SHARE {
+        return error;
+    }
+    Error::ContextWindowOverflow(format!(
+        "{message} (taken for a context overflow: about {tokens} of {limit} tokens)"
+    ))
+}
+
 /// Map a mid-stream event error (`ConverseStreamOutputError`), mirroring the TS rethrow cases.
 fn map_stream_event_error(
     error: aws_sdk_bedrockruntime::error::SdkError<ConverseStreamOutputError, RawMessage>,
@@ -684,7 +749,7 @@ impl BedrockModel {
                     builder = builder.guardrail_config(guardrail.to_stream()?);
                 }
 
-                let response = builder.send().await.map_err(|error| map_sdk_error(error, self.region().as_deref()))?;
+                let response = builder.send().await.map_err(|error| self.map_send_error(error, &config, messages, options))?;
                 let mut stream = response.stream;
                 let mut last_stop_reason: Option<String> = None;
                 let mut redaction_emitted = false;
@@ -756,7 +821,7 @@ impl BedrockModel {
                     builder = builder.guardrail_config(guardrail.to_converse()?);
                 }
 
-                let response = builder.send().await.map_err(|error| map_sdk_error(error, self.region().as_deref()))?;
+                let response = builder.send().await.map_err(|error| self.map_send_error(error, &config, messages, options))?;
                 for event in parse::map_converse_output(&config, &response)? {
                     yield event;
                 }
@@ -968,6 +1033,37 @@ mod tests {
             );
         }
         assert!(!is_context_window_overflow("ValidationException: something else"));
+    }
+
+    #[test]
+    fn a_generic_invalid_request_from_a_full_ergo_window_is_an_overflow() {
+        let invalid = || Error::model("ValidationException: The provided request is not valid");
+        let ergo = "global.amazon.ergo-1.0";
+        let full = generic_overflow(invalid(), ergo, Some(1_000), || 900);
+        assert!(
+            matches!(&full, Error::ContextWindowOverflow(m) if m.contains("about 900 of 1000")),
+            "{full:?}"
+        );
+        // A small prompt, another model, an unknown window or another error stay as they are.
+        assert!(matches!(
+            generic_overflow(invalid(), ergo, Some(1_000), || 100),
+            Error::Model { .. }
+        ));
+        assert!(matches!(
+            generic_overflow(invalid(), "anthropic.claude", Some(1_000), || 900),
+            Error::Model { .. }
+        ));
+        assert!(matches!(
+            generic_overflow(invalid(), ergo, None, || 900),
+            Error::Model { .. }
+        ));
+        let other = generic_overflow(
+            Error::model("ValidationException: bad tool"),
+            ergo,
+            Some(1_000),
+            || 900,
+        );
+        assert!(matches!(other, Error::Model { .. }));
     }
 
     #[test]
