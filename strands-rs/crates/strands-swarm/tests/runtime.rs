@@ -2690,8 +2690,16 @@ async fn reload_check_tells_whether_a_binary_changes_the_cached_prefix_and_what_
     let json = dir.path().join("prefix.json");
     std::fs::write(&json, prefix.to_string()).unwrap();
     let other = dir.path().join("other-swarm");
-    std::fs::write(&other, format!("#!/bin/sh\ncat {}\n", json.display())).unwrap();
-    std::fs::set_permissions(&other, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    // Written by a child `sh`: a write descriptor held by this multi-threaded test process would
+    // leak into children other tests fork concurrently, and running it would fail with "Text file
+    // busy".
+    let status = std::process::Command::new("sh")
+        .args(["-c", "printf '%s\\n' \"$1\" > \"$2\" && chmod 755 \"$2\"", "sh"])
+        .arg(format!("#!/bin/sh\ncat {}", json.display()))
+        .arg(&other)
+        .status()
+        .unwrap();
+    assert!(status.success());
     let changed = swarm.reload_check(&other).await.unwrap();
     assert!(changed.contains("(tool wait)"), "{changed}");
     assert!(
