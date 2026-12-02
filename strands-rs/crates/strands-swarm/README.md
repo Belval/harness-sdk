@@ -148,7 +148,10 @@ STRANDS_SWARM_AWS_PROFILE=swarm STRANDS_SWARM_AWS_CONFIG_FILE=~/.config/strands-
   - The point follows the window on a `/model` switch. The log notes 90%.
   - A summary brings the input down to half the point: how many of the oldest turns go into it
     follows their token counts. The task message stays verbatim, and so do the latest four
-    messages. If the first pass leaves the input above the point, a second pass runs. The log
+    messages. So does the request the current turn answers (the latest user message after the
+    task with no tool result: the mail or prompt that started it): when it falls in the
+    summarized range, its text (up to 20k characters) is kept in the first message after the
+    summary, carried through later summaries until a newer turn starts. If the first pass leaves the input above the point, a second pass runs. The log
     notes `context compacted: older turns summarized, 305.0k → 98.1k tokens`. The summarizer's
     prompt is the SDK's plus one ask: end with every commitment still open (what, to whom, by
     when, and whether a schedule, job, child or todo will bring it back).

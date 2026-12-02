@@ -469,11 +469,13 @@ async fn summarize_down_to(
     let Some(first) = messages.first().filter(|m| m.role == Role::User) else {
         return Ok(None);
     };
-    let (task, earlier): (Vec<ContentBlock>, Vec<ContentBlock>) = first
+    let (earlier, task): (Vec<ContentBlock>, Vec<ContentBlock>) = first
         .content
         .iter()
         .cloned()
-        .partition(|block| !is_summary(block));
+        .partition(|block| is_summary(block) || is_carried(block));
+    let (old_carried, earlier): (Vec<ContentBlock>, Vec<ContentBlock>) =
+        earlier.into_iter().partition(is_carried);
     let sizes: Vec<u64> = messages
         .iter()
         .map(|m| heuristic(std::slice::from_ref(m)))
@@ -498,9 +500,17 @@ async fn summarize_down_to(
             }
         }
     }
-    let Some((cut, removed)) = cut else {
+    let Some((cut, mut removed)) = cut else {
         return Ok(None);
     };
+    // The request this turn answers stays verbatim: carried into message 0 when it falls in the
+    // summarized range, still carried while no newer turn has started, dropped once one has.
+    let carried = match turn_opener(messages) {
+        Some(index) if index < cut => carry(&messages[index]),
+        Some(_) => None,
+        None => old_carried.first().cloned(),
+    };
+    removed += heuristic_blocks(&old_carried) as f64 * scale;
     let forked = match fork {
         Some(fork) => {
             fork.summarize(model, messages, cut, !earlier.is_empty(), tokens, scale)
@@ -528,12 +538,58 @@ async fn summarize_down_to(
         removed.round() as u64,
         Some(&summary),
     );
-    let added = heuristic_blocks(std::slice::from_ref(&ContentBlock::Text(text.clone()))) as f64 * scale;
+    let mut added = vec![ContentBlock::Text(text)];
+    added.extend(carried);
+    let added_tokens = heuristic_blocks(&added) as f64 * scale;
     let mut kept = task;
-    kept.push(ContentBlock::Text(text));
+    kept.extend(added);
     messages[0].content = kept;
     messages.drain(1..cut);
-    Ok(Some((tokens as f64 - removed + added).max(0.0).round() as u64))
+    Ok(Some(
+        (tokens as f64 - removed + added_tokens).max(0.0).round() as u64
+    ))
+}
+
+/// How the copy of the request a turn answers starts in message 0 ([`carry`]).
+const CARRIED_PREFIX: &str = "[The message this turn answers, kept verbatim through summaries]";
+/// Characters of that request [`carry`] keeps.
+const CARRIED_CHARS: usize = 20_000;
+
+fn is_carried(block: &ContentBlock) -> bool {
+    matches!(block, ContentBlock::Text(text) if text.starts_with(CARRIED_PREFIX))
+}
+
+/// The latest user message after the first that holds no tool result: the mail or prompt the
+/// current turn answers, whose text a summary would otherwise only paraphrase.
+fn turn_opener(messages: &[Message]) -> Option<usize> {
+    (1..messages.len()).rev().find(|&index| {
+        let message = &messages[index];
+        message.role == Role::User
+            && !message
+                .content
+                .iter()
+                .any(|block| matches!(block, ContentBlock::ToolResult(_)))
+            && message
+                .content
+                .iter()
+                .any(|block| matches!(block, ContentBlock::Text(text) if !text.trim().is_empty()))
+    })
+}
+
+/// `message`'s text as the block [`summarize_down_to`] keeps in message 0, cut at
+/// [`CARRIED_CHARS`]; `None` when it has none.
+fn carry(message: &Message) -> Option<ContentBlock> {
+    let text = message.text();
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let mut kept: String = text.chars().take(CARRIED_CHARS).collect();
+    let more = text.chars().count().saturating_sub(CARRIED_CHARS);
+    if more > 0 {
+        kept.push_str(&format!("\n[… {more} more characters, covered by the summary]"));
+    }
+    Some(ContentBlock::Text(format!("{CARRIED_PREFIX}\n{kept}")))
 }
 
 fn is_summary(block: &ContentBlock) -> bool {
@@ -859,6 +915,71 @@ mod tests {
             .iter()
             .all(|b| matches!(b, ContentBlock::Text(_))));
         assert!(input[0].text().contains("[tool call shell]"));
+    }
+
+    #[tokio::test]
+    async fn the_request_a_turn_answers_stays_verbatim_until_a_newer_turn_starts() {
+        let (agent, _model) = agent(&["SUMMARY one", "SUMMARY two", "SUMMARY three"]);
+        let (manager, _events) = manager(Some(10_000), None);
+        let mut messages = tool_loop(2);
+        messages.push(Message::user("please fix bug #42 in parser.rs"));
+        messages.extend(tool_loop(45).into_iter().skip(1));
+        let before = heuristic(&messages);
+        assert!(pass(&manager, &agent, &mut messages, before, false).await);
+        assert_well_formed(&messages);
+        let first = messages[0].text();
+        assert!(
+            first.starts_with("the task") && first.contains("SUMMARY one"),
+            "{first}"
+        );
+        assert!(
+            first.contains(&format!("{CARRIED_PREFIX}\nplease fix bug #42 in parser.rs")),
+            "{first}"
+        );
+
+        // Still the current turn at the next summary: carried again, once.
+        messages.extend(tool_loop(45).into_iter().skip(1));
+        let before = heuristic(&messages);
+        assert!(pass(&manager, &agent, &mut messages, before, false).await);
+        let first = messages[0].text();
+        assert!(
+            first.contains("SUMMARY two") && !first.contains("SUMMARY one"),
+            "{first}"
+        );
+        assert_eq!(first.matches("please fix bug #42").count(), 1, "{first}");
+
+        // A newer turn that the summary leaves alone retires the old copy.
+        messages.push(Message::new(
+            Role::Assistant,
+            vec![ContentBlock::Text("done".into())],
+        ));
+        messages.push(Message::user("next: bug #43"));
+        messages.extend(tool_loop(45).into_iter().skip(1));
+        let before = heuristic(&messages);
+        assert!(pass(&manager, &agent, &mut messages, before, false).await);
+        let first = messages[0].text();
+        assert!(!first.contains("bug #42"), "{first}");
+        assert!(
+            first.contains("next: bug #43") || messages.iter().skip(1).any(|m| m.text() == "next: bug #43")
+        );
+    }
+
+    #[test]
+    fn a_long_request_is_carried_cut_and_tool_results_open_no_turn() {
+        let long = Message::user("y".repeat(CARRIED_CHARS + 5));
+        let Some(ContentBlock::Text(text)) = carry(&long) else {
+            panic!()
+        };
+        assert!(
+            text.ends_with("[… 5 more characters, covered by the summary]"),
+            "{}",
+            &text[text.len() - 80..]
+        );
+        assert_eq!(turn_opener(&tool_loop(3)), None);
+        assert_eq!(
+            turn_opener(&[Message::user("task"), Message::user("mail")]),
+            Some(1)
+        );
     }
 
     /// Arms `compact` and then edits the context, like the swarm's cache pruning, so the SDK
