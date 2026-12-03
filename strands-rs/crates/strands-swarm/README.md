@@ -347,6 +347,10 @@ STRANDS_SWARM_AWS_PROFILE=swarm STRANDS_SWARM_AWS_CONFIG_FILE=~/.config/strands-
     change)` in its log line, `/status` and `list_agents`; `/status` starts with
     `agents 3/100 · calls 8/8 · load 45/128 · disk 120 GB free (−1.0 GB/day, ~9 days) · 8.2M inodes free` (the least
     free bytes and inodes over the disks the disk guard watches). Holds are logged as `host_held` in `events.jsonl`.
+  - Before anything is held: while the load is past half the limit (with the default, more
+    runnable work than CPUs), a `spawn_agent` or `run_background` that starts at once says so in
+    its reply (`Host load is 87 (new work waits above 128): prefer fewer concurrent heavy builds
+    and tests, or run them elsewhere.`), so the model can spread work out first.
   - The host is read from `/proc` at most once a second. A held caller looks again each second,
     and every fresh reading (and every `/max-load` or `/min-free-mem` change) wakes all held
     callers, so one reading releases them all; off Linux nothing is held.

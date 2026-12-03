@@ -3418,6 +3418,31 @@ fn host_probe(
     })
 }
 
+#[test]
+fn a_host_past_half_its_load_limit_is_noted_before_anything_is_held() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let dir = tempfile::tempdir().unwrap();
+    let load = Arc::new(AtomicU64::new(5));
+    let mut config = SwarmConfig::new(mock_factory(&Scripts::default()), dir.path());
+    config.max_load = 10.0;
+    config.host_probe = host_probe(&load, 1 << 40, &Arc::default());
+    let (swarm, _events) = Swarm::new(config);
+    assert_eq!(swarm.host_strained(), None);
+    load.store(8, Ordering::SeqCst);
+    std::thread::sleep(strands_swarm::runtime::HOST_POLL);
+    let note = swarm.host_strained().unwrap();
+    assert!(
+        note.contains("Host load is 8 (new work waits above 10)"),
+        "{note}"
+    );
+    // Past the limit, the hold says so instead; with no limit, nothing is noted.
+    load.store(20, Ordering::SeqCst);
+    std::thread::sleep(strands_swarm::runtime::HOST_POLL);
+    assert_eq!(swarm.host_strained(), None);
+    swarm.set_max_load(Some(0.0));
+    assert_eq!(swarm.host_strained(), None);
+}
+
 #[tokio::test]
 async fn an_overloaded_host_holds_new_model_calls_and_jobs_until_it_recovers() {
     use std::sync::atomic::{AtomicU64, Ordering};

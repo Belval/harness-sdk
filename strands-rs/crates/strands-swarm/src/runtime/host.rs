@@ -161,6 +161,21 @@ impl Swarm {
         })
     }
 
+    /// A note for a caller adding work while the host is past half its load limit (with the
+    /// default limit, twice the CPUs: more runnable work than CPUs) but nothing is held yet, so a
+    /// model can spread work out before [`Self::host_busy`] holds it; `None` below that.
+    pub fn host_strained(&self) -> Option<String> {
+        let stats = self.host()?;
+        let max_load = self.max_load();
+        (max_load > 0.0 && stats.load > max_load / 2.0 && stats.load <= max_load).then(|| {
+            format!(
+                " Host load is {:.0} (new work waits above {max_load:.0}): prefer fewer \
+                 concurrent heavy builds and tests, or run them elsewhere.",
+                stats.load
+            )
+        })
+    }
+
     /// Wait while [`Self::host_busy`] (with `disk`, also while disk space is low:
     /// [`Swarm::guard_disk`]), published as [`SwarmEvent::HostHeld`] for agent `id`. Errors with
     /// [`Error::Cancelled`] when `cancel` fires or the swarm shuts down first. An agent in the

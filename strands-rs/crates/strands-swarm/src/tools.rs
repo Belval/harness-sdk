@@ -301,10 +301,11 @@ async fn run_background_tool(
         ));
     }
     Ok(format!(
-        "Started job {} in {}; output: {}. You will get a message when it ends.",
+        "Started job {} in {}; output: {}. You will get a message when it ends.{}",
         job.label(),
         job.meta.cwd.display(),
-        swarm.job_log(&job.meta.id).display()
+        swarm.job_log(&job.meta.id).display(),
+        swarm.host_strained().unwrap_or_default()
     ))
 }
 
@@ -559,7 +560,8 @@ async fn spawn_tool(swarm: Swarm, me: String, input: SpawnInput, _ctx: ToolConte
     });
     if info.status != AgentStatus::Queued {
         return Ok(format!(
-            "Spawned {described}. Its replies will arrive as messages.{budget}"
+            "Spawned {described}. Its replies will arrive as messages.{budget}{}",
+            swarm.host_strained().unwrap_or_default()
         ));
     }
     Ok(format!(
