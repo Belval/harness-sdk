@@ -357,6 +357,8 @@ pub fn import(
     renames: &[(String, String)],
     config: Option<&Path>,
 ) -> Result<Vec<String>, String> {
+    // Absolute: git runs from the repos' directories, where a relative bundle path is wrong.
+    let src = &std::fs::canonicalize(src).map_err(|e| format!("{}: {e}", src.display()))?;
     let bytes = std::fs::read(src.join("manifest.json")).map_err(io)?;
     let bytes = rename_bytes(&bytes, renames).unwrap_or(bytes);
     let manifest: Manifest = serde_json::from_slice(&bytes).map_err(io)?;
@@ -522,7 +524,17 @@ fn restore_config(src: &Path, config: &Path, renames: &[(String, String)]) -> Re
 
 /// Whether `byte` can continue a path component (a rename's `from` must end at a boundary).
 fn continues_name(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.')
+    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')
+}
+
+/// Whether `rest`, what follows a rename's `from`, continues its last path component: a name
+/// character, or a `.` followed by one (`/home/a.bak`, not the end of a sentence `/home/a.`).
+fn continues_component(rest: &[u8]) -> bool {
+    match rest {
+        [b'.', next, ..] => continues_name(*next) || *next == b'.',
+        [first, ..] => continues_name(*first),
+        [] => false,
+    }
 }
 
 /// `data` with every `from` of `renames` that ends at a name boundary replaced by its `to`, in
@@ -537,7 +549,7 @@ pub fn rename_bytes(data: &[u8], renames: &[(String, String)]) -> Option<Vec<u8>
         let found = firsts.contains(&data[at]).then(|| {
             order.iter().find(|(from, _)| {
                 let end = at + from.len();
-                data[at..].starts_with(from.as_bytes()) && data.get(end).is_none_or(|&b| !continues_name(b))
+                data[at..].starts_with(from.as_bytes()) && !continues_component(&data[end.min(data.len())..])
             })
         });
         match found.flatten() {
@@ -870,7 +882,12 @@ mod tests {
         std::fs::remove_dir_all(&repo).unwrap();
         std::fs::remove_dir_all(&tree).unwrap();
         std::fs::remove_dir_all(&state).unwrap();
-        let lines = import(&dest, &state, None, &[], None).unwrap();
+        // Given relative to the current directory, as `--import x/run.export` is.
+        let cwd = std::env::current_dir().unwrap();
+        let up = "../".repeat(cwd.components().count() - 1);
+        let relative = PathBuf::from(up).join(dest.strip_prefix("/").unwrap());
+        assert!(relative.is_relative());
+        let lines = import(&relative, &state, None, &[], None).unwrap();
 
         assert!(state.join("run1/swarm.json").exists(), "{lines:?}");
         assert_eq!(
@@ -896,11 +913,11 @@ mod tests {
             ("/home/old".to_owned(), "/home/new".to_owned()),
             ("/local/home/old".to_owned(), "/local/home/new".to_owned()),
         ];
-        let text = "cd /local/home/old/w && ls /home/old; /home/older /home/old-x \"/home/old\"";
+        let text = "cd /local/home/old/w && ls /home/old; /home/older /home/old-x \"/home/old\" /home/old.bak /home/old.";
         let renamed = String::from_utf8(rename_bytes(text.as_bytes(), &renames).unwrap()).unwrap();
         assert_eq!(
             renamed,
-            "cd /local/home/new/w && ls /home/new; /home/older /home/old-x \"/home/new\""
+            "cd /local/home/new/w && ls /home/new; /home/older /home/old-x \"/home/new\" /home/old.bak /home/new."
         );
         // A `to` holding a `from` is not renamed again; no match is `None`.
         let swap = [("/a".to_owned(), "/a/a".to_owned())];
