@@ -239,6 +239,11 @@ struct Cli {
     /// `--export-dirs-to` prefix.
     #[arg(long, value_name = "HOST", requires = "import")]
     import_from: Option<String>,
+    /// With `--import`: rewrite a path prefix in the run's manifest, state, conversations, memory
+    /// and config, for a machine with another user or home (`/home/old=/home/new`); repeatable,
+    /// the longest prefix wins.
+    #[arg(long, value_name = "FROM=TO", requires = "import", value_parser = parse_rename)]
+    import_rename: Vec<(String, String)>,
     /// JSON price table (USD per 1M tokens) over the built-in one, keyed by model-id substring:
     /// `{"opus": {"input": 5, "output": 25, "cache_read": 0.5, "cache_write": 6.25}}`; cache
     /// prices default to 0.1x and 1.25x input.
@@ -322,7 +327,13 @@ async fn run(cli: Cli) -> Result<Exit, Box<dyn std::error::Error>> {
     if let Some(src) = &cli.import {
         let base = state::run_dir("_")?;
         let base = base.parent().ok_or("no state directory")?;
-        let lines = strands_swarm::export::import(src, base, cli.import_from.as_deref())?;
+        let lines = strands_swarm::export::import(
+            src,
+            base,
+            cli.import_from.as_deref(),
+            &cli.import_rename,
+            strands_swarm::export::config_dir().as_deref(),
+        )?;
         lines.iter().for_each(|line| println!("{line}"));
         return Ok(Exit::Quit);
     }
@@ -331,6 +342,7 @@ async fn run(cli: Cli) -> Result<Exit, Box<dyn std::error::Error>> {
         let options = strands_swarm::export::ExportOptions {
             dirs_to: cli.export_dirs_to.clone(),
             dirs_exclude: cli.export_dirs_exclude.clone(),
+            config: strands_swarm::export::config_dir(),
         };
         let lines = strands_swarm::export::export(&dir, &saved, dest, &options)?;
         lines.iter().for_each(|line| println!("{line}"));
@@ -798,6 +810,17 @@ fn print_event(event: &SwarmEvent) {
 
 fn first_line(text: &str) -> &str {
     text.lines().next().unwrap_or_default()
+}
+
+/// `FROM=TO` of `--import-rename`, both absolute.
+fn parse_rename(value: &str) -> Result<(String, String), String> {
+    match value.split_once('=') {
+        Some((from, to)) if from.starts_with('/') && to.starts_with('/') => Ok((
+            from.trim_end_matches('/').to_owned(),
+            to.trim_end_matches('/').to_owned(),
+        )),
+        _ => Err(format!("expected FROM=TO, two absolute paths: {value}")),
+    }
 }
 
 #[cfg(test)]

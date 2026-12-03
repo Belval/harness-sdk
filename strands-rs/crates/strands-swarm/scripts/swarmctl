@@ -48,6 +48,8 @@ usage:
                                                          it, copy the agents' non-git directories from old-host
                                                          (ssh) or S3 (default: the export's --dirs-to), then
                                                          resume the run
+                                                         [--rename /home/old=/home/new]... rewrites the old
+                                                         paths for another user or home
 Environment for the swarm (credentials, PATH) is captured at `start` into <state>/<run>/env.
 AWS settings for the swarm's own Bedrock calls go in STRANDS_SWARM_AWS_PROFILE,
 STRANDS_SWARM_AWS_CONFIG_FILE, STRANDS_SWARM_AWS_SHARED_CREDENTIALS_FILE and
@@ -312,7 +314,16 @@ export_run() {
   echo "on the new machine: swarmctl import $file $(hostname -f)"
 }
 import_run() {
-  local file; file="$(readlink -f "$1")" host="${2:-}"
+  local positional=() renames=()
+  while (( $# )); do
+    case "$1" in
+      # Another user or home: rewrite the old paths in the state, history and config.
+      --rename) renames+=(--import-rename "$2"); shift ;;
+      *) positional+=("$1") ;;
+    esac
+    shift
+  done
+  local file; file="$(readlink -f "${positional[0]}")" host="${positional[1]:-}"
   [[ -f "$file" ]] || die "no file $file"
   local tmp; tmp="$(mktemp -d "$(dirname "$file")/.import.XXXX")"
   trap 'rm -rf "$tmp"' RETURN
@@ -325,7 +336,7 @@ import_run() {
     tar -C "$tmp" -xzf "$src/state.tar.gz" "$run/bin/current"
     binary="$tmp/$run/bin/current"
   fi
-  "$binary" --import "$src" ${host:+--import-from "$host"}
+  "$binary" --import "$src" ${host:+--import-from "$host"} ${renames[@]+"${renames[@]}"}
   # The binary that exported the run runs it here (the run's old one kept for a rollback).
   local dir; dir="$(run_dir "$run")"
   if ! cmp -s "$binary" "$dir/bin/current"; then

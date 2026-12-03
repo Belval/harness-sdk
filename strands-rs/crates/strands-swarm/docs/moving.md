@@ -6,7 +6,7 @@ An export (`swarmctl export self-improve`) is one file, `self-improve.export.tar
 
 Use this to move everything as it was: all agents, their mail, jobs, schedules and memory.
 
-1. On the new machine, log in as the same user. The paths must match (`/local/home/belvae/workplace/...`), because agents store absolute paths.
+1. On the new machine, log in as the same user, so the paths match (`/local/home/belvae/workplace/...`): agents store absolute paths. As another user, add `--rename /local/home/belvae=/local/home/$USER --rename /home/belvae=$HOME` to the import in step 4: it rewrites those paths in the repos' places, the state, every conversation, the memory and the config. The swarm's config (`~/.config/strands-swarm`: MCP config, instructions, AWS config) comes along, with files already there kept. The import names each `credential_process` it restored: point those at an account the new user can use (Bedrock and any MCP credentials are the user's own).
 2. Copy over `self-improve.export.tar` and `swarmctl-for-new-desktop` (the script).
 3. `mwinit`
 4. Run:

@@ -15,7 +15,12 @@
 //! - `rustfactory/`: the live work and rules in a rustfactory product's layout
 //!   ([`crate::rustfactory`]).
 //!
-//! Agents keep absolute paths, so the new machine needs the same user and directory layout.
+//! - `config/`: the swarm's config directory (`~/.config/strands-swarm`: MCP config,
+//!   instructions, AWS config), backups left out.
+//!
+//! Agents keep absolute paths, so the new machine needs the same directory layout, or
+//! `--import-rename /home/old=/home/new` to rewrite them in the state, history and config on the
+//! way in.
 //! Working directories outside git can be any size (a terabyte here): import copies them from the
 //! old machine with rsync when given its host, skipping build output and the worktrees it
 //! recreates from the bundles.
@@ -98,6 +103,13 @@ pub struct ExportOptions {
     pub dirs_to: Option<String>,
     /// More globs to leave out of them (`*/corpus/*`), as `aws s3 sync --exclude` takes.
     pub dirs_exclude: Vec<String>,
+    /// The swarm's config directory to carry along ([`config_dir`]); `None` carries none.
+    pub config: Option<PathBuf>,
+}
+
+/// The swarm's config directory, `~/.config/strands-swarm` (where the memory lives).
+pub fn config_dir() -> Option<PathBuf> {
+    crate::memory::Memory::default_path().and_then(|path| path.parent().map(Path::to_path_buf))
 }
 
 /// How to bring the agents back, in every export (`docs/moving.md`).
@@ -232,6 +244,10 @@ pub fn export(
         .and_then(|path| std::fs::read_to_string(path).ok())
         .unwrap_or_default();
     std::fs::write(dest.join("memory.md"), &memory).map_err(io)?;
+    if let Some(config) = &options.config {
+        let copied = copy_config(config, &dest.join("config"))?;
+        lines.push(format!("config: {copied} files from {}", config.display()));
+    }
     let journal = std::fs::read_to_string(run_dir.join("journal.jsonl")).unwrap_or_default();
     let rf = dest.join("rustfactory");
     let line = crate::rustfactory::write(&rf, &manifest.run, saved, &manifest.agents, &journal, &memory)
@@ -330,9 +346,20 @@ fn outermost(dirs: impl Iterator<Item = PathBuf>) -> Vec<PathBuf> {
 /// Put an export back: the repos (cloned from their bundles where missing, else fetched into),
 /// the agents' worktrees with their uncommitted work, the directories outside git (rsynced from
 /// `from`, the old machine's ssh host, when given) and the run's state under `state_parent`.
-pub fn import(src: &Path, state_parent: &Path, from: Option<&str>) -> Result<Vec<String>, String> {
-    let manifest: Manifest =
-        serde_json::from_slice(&std::fs::read(src.join("manifest.json")).map_err(io)?).map_err(io)?;
+///
+/// `renames` (`from`, `to`) rewrite path prefixes in the manifest, the state, the memory and the
+/// config, for a machine whose user or home differs; empty for the same layout. The export's
+/// config files go into `config` ([`config_dir`]) unless already there.
+pub fn import(
+    src: &Path,
+    state_parent: &Path,
+    from: Option<&str>,
+    renames: &[(String, String)],
+    config: Option<&Path>,
+) -> Result<Vec<String>, String> {
+    let bytes = std::fs::read(src.join("manifest.json")).map_err(io)?;
+    let bytes = rename_bytes(&bytes, renames).unwrap_or(bytes);
+    let manifest: Manifest = serde_json::from_slice(&bytes).map_err(io)?;
     let run_dir = state_parent.join(&manifest.run);
     if run_dir.exists() {
         return Err(format!(
@@ -383,10 +410,8 @@ pub fn import(src: &Path, state_parent: &Path, from: Option<&str>) -> Result<Vec
         }
     }
     let memory = src.join("memory.md");
-    if let (Some(path), Ok(text)) = (
-        crate::memory::Memory::default_path(),
-        std::fs::read_to_string(&memory),
-    ) {
+    let memory_text = std::fs::read_to_string(&memory).map(|text| rename_text(&text, renames));
+    if let (Some(path), Ok(text)) = (crate::memory::Memory::default_path(), memory_text) {
         match path.exists() {
             true => lines.push(format!(
                 "memory: {} kept; the old machine's is {}",
@@ -424,6 +449,14 @@ pub fn import(src: &Path, state_parent: &Path, from: Option<&str>) -> Result<Vec
         .arg(src.join("state.tar.gz")))
     .map_err(|e| format!("state: {e}"))?;
     lines.push(format!("state: {}", run_dir.display()));
+    if !renames.is_empty() {
+        let files = rewrite_tree(&run_dir, renames, true)?;
+        let pairs: Vec<String> = renames.iter().map(|(a, b)| format!("{a} → {b}")).collect();
+        lines.push(format!("renamed {} in {files} state files", pairs.join(", ")));
+    }
+    if let (true, Some(config)) = (src.join("config").is_dir(), config) {
+        lines.extend(restore_config(&src.join("config"), config, renames)?);
+    }
     if from.is_none() && manifest.dirs_in.is_none() && !manifest.copies().is_empty() {
         let dirs: Vec<String> = manifest
             .copies()
@@ -436,6 +469,126 @@ pub fn import(src: &Path, state_parent: &Path, from: Option<&str>) -> Result<Vec
         ));
     }
     Ok(lines)
+}
+
+/// Copy the files of the config directory `config` (not its backups, nor the memory, written
+/// beside it) into `dest`; how many.
+fn copy_config(config: &Path, dest: &Path) -> Result<usize, String> {
+    let Ok(entries) = std::fs::read_dir(config) else {
+        return Ok(0);
+    };
+    std::fs::create_dir_all(dest).map_err(io)?;
+    let mut copied = 0;
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let skip = name == "memory.md" || name.contains(".bak") || name.ends_with('~');
+        if skip || !entry.file_type().map_err(io)?.is_file() {
+            continue;
+        }
+        std::fs::copy(entry.path(), dest.join(&name)).map_err(io)?;
+        copied += 1;
+    }
+    Ok(copied)
+}
+
+/// Put an export's config files into `config`, renamed, keeping any already there; the files
+/// with a `credential_process` are named, since the new user may need their own credentials.
+fn restore_config(src: &Path, config: &Path, renames: &[(String, String)]) -> Result<Vec<String>, String> {
+    std::fs::create_dir_all(config).map_err(io)?;
+    let mut lines = Vec::new();
+    for entry in std::fs::read_dir(src).map_err(io)?.flatten() {
+        let target = config.join(entry.file_name());
+        if target.exists() {
+            lines.push(format!("config: {} kept", target.display()));
+            continue;
+        }
+        std::fs::copy(entry.path(), &target).map_err(io)?;
+        let text = std::fs::read(&target).map_err(io)?;
+        if let Some(renamed) = rename_bytes(&text, renames) {
+            std::fs::write(&target, renamed).map_err(io)?;
+        }
+        lines.push(format!("config: {}", target.display()));
+        let text = std::fs::read_to_string(&target).unwrap_or_default();
+        for line in text.lines().filter(|line| line.contains("credential_process")) {
+            lines.push(format!(
+                "check credentials: {} says `{}`; change it if this user can't use them",
+                target.display(),
+                line.trim()
+            ));
+        }
+    }
+    Ok(lines)
+}
+
+/// Whether `byte` can continue a path component (a rename's `from` must end at a boundary).
+fn continues_name(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.')
+}
+
+/// `data` with every `from` of `renames` that ends at a name boundary replaced by its `to`, in
+/// one pass, the longest `from` first (`/local/home/a` before `/home/a`); `None` when nothing
+/// matched.
+pub fn rename_bytes(data: &[u8], renames: &[(String, String)]) -> Option<Vec<u8>> {
+    let mut order: Vec<&(String, String)> = renames.iter().filter(|(from, _)| !from.is_empty()).collect();
+    order.sort_by_key(|(from, _)| std::cmp::Reverse(from.len()));
+    let firsts: BTreeSet<u8> = order.iter().map(|(from, _)| from.as_bytes()[0]).collect();
+    let (mut out, mut at, mut changed) = (Vec::new(), 0, false);
+    while at < data.len() {
+        let found = firsts.contains(&data[at]).then(|| {
+            order.iter().find(|(from, _)| {
+                let end = at + from.len();
+                data[at..].starts_with(from.as_bytes()) && data.get(end).is_none_or(|&b| !continues_name(b))
+            })
+        });
+        match found.flatten() {
+            Some((from, to)) => {
+                out.extend_from_slice(to.as_bytes());
+                at += from.len();
+                changed = true;
+            }
+            None => {
+                out.push(data[at]);
+                at += 1;
+            }
+        }
+    }
+    changed.then_some(out)
+}
+
+fn rename_text(text: &str, renames: &[(String, String)]) -> String {
+    rename_bytes(text.as_bytes(), renames)
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .unwrap_or_else(|| text.to_owned())
+}
+
+/// Rewrite `renames` in the text files under `dir` (with `top`, not its `bin/`, the binaries);
+/// a file with a NUL in its first 8 KiB is binary and left alone, except `args*` and `env*`,
+/// whose arguments are NUL-separated. Returns how many files changed.
+fn rewrite_tree(dir: &Path, renames: &[(String, String)], top: bool) -> Result<usize, String> {
+    let mut changed = 0;
+    for entry in std::fs::read_dir(dir).map_err(io)?.flatten() {
+        let kind = entry.file_type().map_err(io)?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if kind.is_dir() {
+            if !(top && name == "bin") {
+                changed += rewrite_tree(&entry.path(), renames, false)?;
+            }
+            continue;
+        }
+        if !kind.is_file() {
+            continue;
+        }
+        let data = std::fs::read(entry.path()).map_err(io)?;
+        let listed = top && (name.starts_with("args") || name.starts_with("env"));
+        if !listed && data[..data.len().min(8192)].contains(&0) {
+            continue;
+        }
+        if let Some(renamed) = rename_bytes(&data, renames) {
+            std::fs::write(entry.path(), renamed).map_err(io)?;
+            changed += 1;
+        }
+    }
+    Ok(changed)
 }
 
 /// The rsync excludes for copying `dir`: build output, the checkouts inside it (recreated from
@@ -717,7 +870,7 @@ mod tests {
         std::fs::remove_dir_all(&repo).unwrap();
         std::fs::remove_dir_all(&tree).unwrap();
         std::fs::remove_dir_all(&state).unwrap();
-        let lines = import(&dest, &state, None).unwrap();
+        let lines = import(&dest, &state, None, &[], None).unwrap();
 
         assert!(state.join("run1/swarm.json").exists(), "{lines:?}");
         assert_eq!(
@@ -732,9 +885,92 @@ mod tests {
         assert_eq!(std::fs::read_to_string(tree.join("untracked")).unwrap(), "new\n");
         assert!(tree.join("f").exists());
         assert!(
-            import(&dest, &state, None).is_err(),
+            import(&dest, &state, None, &[], None).is_err(),
             "an existing run is not overwritten"
         );
+    }
+
+    #[test]
+    fn a_rename_rewrites_whole_path_prefixes_longest_first_in_one_pass() {
+        let renames = [
+            ("/home/old".to_owned(), "/home/new".to_owned()),
+            ("/local/home/old".to_owned(), "/local/home/new".to_owned()),
+        ];
+        let text = "cd /local/home/old/w && ls /home/old; /home/older /home/old-x \"/home/old\"";
+        let renamed = String::from_utf8(rename_bytes(text.as_bytes(), &renames).unwrap()).unwrap();
+        assert_eq!(
+            renamed,
+            "cd /local/home/new/w && ls /home/new; /home/older /home/old-x \"/home/new\""
+        );
+        // A `to` holding a `from` is not renamed again; no match is `None`.
+        let swap = [("/a".to_owned(), "/a/a".to_owned())];
+        assert_eq!(rename_bytes(b"/a/b", &swap).unwrap(), b"/a/a/b");
+        assert_eq!(rename_bytes(b"nothing here", &renames), None);
+    }
+
+    #[test]
+    fn a_renamed_import_lands_under_the_new_home_with_its_state_and_config_rewritten() {
+        let root = tempfile::tempdir().unwrap();
+        let (old, new) = (root.path().join("old"), root.path().join("new"));
+        let repo = old.join("w/repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        sh(
+            &repo,
+            &format!("git init -q -b main && echo x > f && git add f && {COMMIT} -m one && echo y > f"),
+        );
+        let state = root.path().join("state");
+        let run = state.join("run1");
+        std::fs::create_dir_all(run.join("bin")).unwrap();
+        let cwd = repo.display().to_string();
+        std::fs::write(run.join("swarm.json"), format!("{{\"cwd\": \"{cwd}\"}}")).unwrap();
+        std::fs::write(run.join("args"), format!("--cwd\0{cwd}\0")).unwrap();
+        std::fs::write(run.join("bin/current"), format!("\0ELF{cwd}")).unwrap();
+        let saved: SwarmState = serde_json::from_value(serde_json::json!({
+            "run_id": "r", "cwd": repo, "next_id": 2,
+            "agents": [{"id": "a1", "parent": "user", "cwd": repo, "task": "t", "status": "idle", "mailbox": []}],
+        }))
+        .unwrap();
+        let dest = root.path().join("export");
+        let old_config = old.join(".config/strands-swarm");
+        std::fs::create_dir_all(&old_config).unwrap();
+        let creds = format!("credential_process = {}/bin/creds\n", old.display());
+        std::fs::write(old_config.join("aws-config"), creds).unwrap();
+        std::fs::write(old_config.join("mcp.json.bak"), "{}").unwrap();
+        let options = ExportOptions {
+            config: Some(old_config),
+            ..ExportOptions::default()
+        };
+        export(&run, &saved, &dest, &options).unwrap();
+        assert!(!dest.join("config/mcp.json.bak").exists(), "backups stay behind");
+        std::fs::remove_dir_all(&state).unwrap();
+
+        let renames = [(old.display().to_string(), new.display().to_string())];
+        let config = root.path().join("config");
+        let lines = import(&dest, &state, None, &renames, Some(&config)).unwrap();
+        let moved = new.join("w/repo");
+        assert_eq!(
+            std::fs::read_to_string(moved.join("f")).unwrap(),
+            "y\n",
+            "{lines:?}"
+        );
+        let swarm = std::fs::read_to_string(state.join("run1/swarm.json")).unwrap();
+        assert!(swarm.contains(&moved.display().to_string()), "{swarm}");
+        let args = std::fs::read(state.join("run1/args")).unwrap();
+        assert_eq!(args, format!("--cwd\0{}\0", moved.display()).into_bytes());
+        let binary = std::fs::read(state.join("run1/bin/current")).unwrap();
+        assert_eq!(
+            binary,
+            format!("\0ELF{cwd}").into_bytes(),
+            "binaries are left alone"
+        );
+
+        let aws = std::fs::read_to_string(config.join("aws-config")).unwrap();
+        assert_eq!(aws, format!("credential_process = {}/bin/creds\n", new.display()));
+        assert!(
+            lines.iter().any(|l| l.starts_with("check credentials:")),
+            "{lines:?}"
+        );
+        assert!(restore_config(&dest.join("config"), &config, &renames).unwrap()[0].ends_with("kept"));
     }
 
     #[test]
