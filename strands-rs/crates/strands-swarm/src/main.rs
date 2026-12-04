@@ -229,6 +229,10 @@ struct Cli {
     /// With `--export-dirs-to`: a glob to leave out of the upload (`*/corpus/*`); repeatable.
     #[arg(long, value_name = "GLOB", requires = "export_dirs_to")]
     export_dirs_exclude: Vec<String>,
+    /// With `--export-dirs-to`: a denylist file, one gitignore-like glob per line
+    /// (`ff-ledger/repros/**`, `**/*.pdf`), each left out of the upload at any depth.
+    #[arg(long, value_name = "FILE", requires = "export_dirs_to")]
+    export_dirs_exclude_from: Option<PathBuf>,
     /// Put back on this machine a run that `--export` wrote into DIR: clone or fetch its repos,
     /// recreate the agents' worktrees with their uncommitted work, restore its state, and exit.
     /// `swarmctl resume <run>` then starts it.
@@ -339,9 +343,15 @@ async fn run(cli: Cli) -> Result<Exit, Box<dyn std::error::Error>> {
     }
     if let (Some(dest), Some(name)) = (&cli.export, &cli.run) {
         let (dir, saved) = load_run(name).await?;
+        let mut dirs_exclude = cli.export_dirs_exclude.clone();
+        if let Some(file) = &cli.export_dirs_exclude_from {
+            let denylist =
+                std::fs::read_to_string(file).map_err(|e| format!("Cannot read {}: {e}", file.display()))?;
+            dirs_exclude.extend(strands_swarm::export::exclude_globs(&denylist));
+        }
         let options = strands_swarm::export::ExportOptions {
             dirs_to: cli.export_dirs_to.clone(),
-            dirs_exclude: cli.export_dirs_exclude.clone(),
+            dirs_exclude,
             config: strands_swarm::export::config_dir(),
         };
         let lines = strands_swarm::export::export(&dir, &saved, dest, &options)?;

@@ -37,7 +37,7 @@ usage:
   swarmctl attach <run>                                  open the TUI (detach with C-b d)
   swarmctl status                                        list runs
   swarmctl boot <run> | unboot <run>                     resume <run> after every reboot (crontab @reboot)
-  swarmctl export <run> [file] [--stop] [--dirs-to s3://…] [--dirs-exclude GLOB]...
+  swarmctl export <run> [file] [--stop] [--dirs-to s3://…] [--dirs-exclude GLOB]... [--dirs-exclude-from FILE]
                                                          write <run>, with its repos, worktrees and uncommitted work,
                                                          to one file (default ./<run>.export.tar) while it keeps
                                                          running (--stop: stop it first); SWARMCTL_BINARY=<newer
@@ -286,6 +286,7 @@ export_run() {
       # Upload the agents' directories outside git there (aws s3 sync), for import to pull.
       --dirs-to) dirs+=(--export-dirs-to "$2"); shift ;;
       --dirs-exclude) dirs+=(--export-dirs-exclude "$2"); shift ;;
+      --dirs-exclude-from) dirs+=(--export-dirs-exclude-from "$(readlink -f "$2")"); shift ;;
       *) args+=("$1") ;;
     esac
     shift

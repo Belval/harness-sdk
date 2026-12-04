@@ -308,6 +308,31 @@ impl Manifest {
 
 /// `aws s3 sync --exclude` globs for copying `dir`: build output, the checkouts inside it, `more`,
 /// and with `shallow` everything below its top level.
+/// `aws s3 sync --exclude` globs for a denylist file (`--export-dirs-exclude-from`): one
+/// gitignore-like glob per line (`#` comments and blank lines skipped), matching at any depth and
+/// covering everything below a match. An aws glob's `*` spans `/`, so `x/**`, `**/x` and `x` all
+/// become the four forms of `x`: itself, below it, and both under any directory.
+pub fn exclude_globs(denylist: &str) -> Vec<String> {
+    denylist
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .flat_map(|line| {
+            let glob = line
+                .trim_start_matches("**/")
+                .trim_end_matches("/**")
+                .trim_matches('/');
+            let glob = glob.replace("**", "*");
+            [
+                glob.clone(),
+                format!("{glob}/*"),
+                format!("*/{glob}"),
+                format!("*/{glob}/*"),
+            ]
+        })
+        .collect()
+}
+
 fn skips(dir: &Path, checkouts: &BTreeSet<PathBuf>, shallow: bool, more: &[String]) -> Vec<String> {
     let mut globs: Vec<String> = [
         "target/*",
@@ -1026,6 +1051,28 @@ mod tests {
             "{lines:?}"
         );
         assert!(restore_config(&dest.join("config"), &config, &renames).unwrap()[0].ends_with("kept"));
+    }
+
+    #[test]
+    fn a_denylist_becomes_aws_globs_at_any_depth() {
+        let globs = exclude_globs("# private\n\nff-ledger/repros/**\n**/*.pdf\n  a/**/out  \n");
+        assert_eq!(
+            globs,
+            [
+                "ff-ledger/repros",
+                "ff-ledger/repros/*",
+                "*/ff-ledger/repros",
+                "*/ff-ledger/repros/*",
+                "*.pdf",
+                "*.pdf/*",
+                "*/*.pdf",
+                "*/*.pdf/*",
+                "a/*/out",
+                "a/*/out/*",
+                "*/a/*/out",
+                "*/a/*/out/*",
+            ]
+        );
     }
 
     #[test]
