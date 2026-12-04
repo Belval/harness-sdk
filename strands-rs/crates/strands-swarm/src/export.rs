@@ -451,6 +451,9 @@ pub fn import(
         .arg(src.join("state.tar.gz")))
     .map_err(|e| format!("state: {e}"))?;
     lines.push(format!("state: {}", run_dir.display()));
+    if let Some(line) = install_binary(&src.join("strands-swarm"), &run_dir.join("bin"))? {
+        lines.push(line);
+    }
     if !renames.is_empty() {
         let files = rewrite_tree(&run_dir, renames, true)?;
         let pairs: Vec<String> = renames.iter().map(|(a, b)| format!("{a} → {b}")).collect();
@@ -471,6 +474,33 @@ pub fn import(
         ));
     }
     Ok(lines)
+}
+
+/// Make the export's binary (`binary`, the one that exported the run) the run's `current` in
+/// `bin`, the state's own kept as `previous` for a rollback: the state carries the binary the run
+/// last started with, which may be days older. `None` when the export has no binary or it is
+/// already current.
+fn install_binary(binary: &Path, bin: &Path) -> Result<Option<String>, String> {
+    let Ok(bytes) = std::fs::read(binary) else {
+        return Ok(None);
+    };
+    let current = bin.join("current");
+    if std::fs::read(&current).is_ok_and(|old| old == bytes) {
+        return Ok(None);
+    }
+    std::fs::create_dir_all(bin).map_err(io)?;
+    if current.exists() {
+        std::fs::rename(&current, bin.join("previous")).map_err(io)?;
+    }
+    let fresh = bin.join("current.new");
+    std::fs::write(&fresh, &bytes).map_err(io)?;
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&fresh, std::fs::Permissions::from_mode(0o755)).map_err(io)?;
+    std::fs::rename(&fresh, &current).map_err(io)?;
+    Ok(Some(format!(
+        "binary: the export's, in {} (the run's own kept as previous)",
+        current.display()
+    )))
 }
 
 /// Copy the files of the config directory `config` (not its backups, nor the memory, written
@@ -959,6 +989,7 @@ mod tests {
         };
         export(&run, &saved, &dest, &options).unwrap();
         assert!(!dest.join("config/mcp.json.bak").exists(), "backups stay behind");
+        std::fs::write(dest.join("strands-swarm"), "\0ELF newer").unwrap();
         std::fs::remove_dir_all(&state).unwrap();
 
         let renames = [(old.display().to_string(), new.display().to_string())];
@@ -974,9 +1005,16 @@ mod tests {
         assert!(swarm.contains(&moved.display().to_string()), "{swarm}");
         let args = std::fs::read(state.join("run1/args")).unwrap();
         assert_eq!(args, format!("--cwd\0{}\0", moved.display()).into_bytes());
+        // The export's binary runs the run; the state's own, kept for a rollback, is not renamed.
         let binary = std::fs::read(state.join("run1/bin/current")).unwrap();
+        assert_eq!(binary, b"\0ELF newer");
+        assert!(
+            lines.iter().any(|l| l.starts_with("binary: the export's")),
+            "{lines:?}"
+        );
+        let previous = std::fs::read(state.join("run1/bin/previous")).unwrap();
         assert_eq!(
-            binary,
+            previous,
             format!("\0ELF{cwd}").into_bytes(),
             "binaries are left alone"
         );
