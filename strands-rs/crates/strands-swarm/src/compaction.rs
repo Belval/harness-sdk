@@ -687,13 +687,20 @@ fn take_slice(rest: &mut VecDeque<ContentBlock>, budget: u64) -> Vec<ContentBloc
 /// One summary of `content`, on the agent's auxiliary model. A call that fails transiently
 /// (throttling, a dropped stream) is tried again, [`SUMMARY_ATTEMPTS`] times in all: the agent's
 /// own calls are retried by its event loop, side calls are not, and a failed compaction holds off
-/// for ten calls, each sent at the full size.
+/// for ten calls, each sent at the full size. A reply with no text (about one summary in a few
+/// hundred) is asked for once more, at once.
 async fn summarize(model: &Arc<dyn Model>, content: Vec<ContentBlock>) -> Result<String> {
     let mut blocks = vec![ContentBlock::text("<content>")];
     blocks.extend(content);
     blocks.push(ContentBlock::text("</content>"));
     let messages = [Message::new(Role::User, blocks)];
-    with_retries(|| summarize_once(model, &messages)).await
+    if let Some(summary) = with_retries(|| summarize_once(model, &messages)).await? {
+        return Ok(summary);
+    }
+    tracing::warn!("the summarizer returned no text, asking once more");
+    with_retries(|| summarize_once(model, &messages))
+        .await?
+        .ok_or_else(|| Error::other("the summarizer returned no text"))
 }
 
 /// `call` until it succeeds or fails for good, [`SUMMARY_ATTEMPTS`] times at most.
@@ -731,7 +738,8 @@ async fn fork_once(
         .filter(|text| !text.is_empty()))
 }
 
-async fn summarize_once(model: &Arc<dyn Model>, messages: &[Message]) -> Result<String> {
+/// One summary: its text, `None` when the reply has none.
+async fn summarize_once(model: &Arc<dyn Model>, messages: &[Message]) -> Result<Option<String>> {
     let options = StreamOptions {
         system_prompt: Some(SystemPrompt::Text(summary_prompt())),
         ..Default::default()
@@ -743,10 +751,7 @@ async fn summarize_once(model: &Arc<dyn Model>, messages: &[Message]) -> Result<
             text = result.message.text();
         }
     }
-    match text.trim() {
-        "" => Err(Error::other("the summarizer returned no text")),
-        summary => Ok(summary.to_owned()),
-    }
+    Ok(Some(text.trim().to_owned()).filter(|summary| !summary.is_empty()))
 }
 
 #[cfg(test)]
@@ -1223,7 +1228,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_failed_summary_leaves_the_context_alone_and_is_reported() {
-        let (agent, _model) = agent(&[""]);
+        // A reply with no text is asked for once more; a second one fails the compaction.
+        let (agent, model) = agent(&["", ""]);
         let (manager, events) = manager(Some(10_000), None);
         let mut messages = tool_loop(45);
         let original = messages.clone();
@@ -1238,6 +1244,19 @@ mod tests {
                 error: "the summarizer returned no text".into()
             }]
         );
+        assert_eq!(model.call_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn one_reply_with_no_text_is_asked_for_again() {
+        let (agent, model) = agent(&["  ", "SUMMARY on the second ask"]);
+        let (manager, events) = manager(Some(10_000), None);
+        let mut messages = tool_loop(45);
+        let tokens = heuristic(&messages);
+        assert!(pass(&manager, &agent, &mut messages, tokens, false).await);
+        assert_eq!(model.call_count(), 2);
+        assert!(messages[0].text().contains("SUMMARY on the second ask"));
+        assert!(matches!(events.lock()[..], [Compaction::Done { .. }]));
     }
 
     #[tokio::test]
@@ -1253,32 +1272,33 @@ mod tests {
 
     #[tokio::test]
     async fn after_a_failed_summary_it_backs_off_until_the_input_grows_or_calls_pass() {
-        let (agent, model) = agent(&["", "", "", "SUMMARY at last", "SUMMARY again"]);
+        let (agent, model) = agent(&["", "", "", "", "", "", "SUMMARY at last", "SUMMARY again"]);
         let control = ContextControl::new(Some(10_000));
         let (manager, events) = manager(Some(10_000), Some(Arc::clone(&control)));
         let mut messages = tool_loop(45);
         let tokens = heuristic(&messages);
 
-        // The first attempt fails; the next calls at about the same size do not retry.
+        // The first attempt fails (two replies with no text); the next calls at about the same
+        // size do not retry.
         assert!(!pass(&manager, &agent, &mut messages, tokens, false).await);
-        assert_eq!(model.call_count(), 1);
+        assert_eq!(model.call_count(), 2);
         for _ in 1..RETRY_CALLS {
             pass(&manager, &agent, &mut messages, tokens + 100, false).await;
         }
-        assert_eq!(model.call_count(), 1, "backing off");
+        assert_eq!(model.call_count(), 2, "backing off");
         // The RETRY_CALLS-th call after the failure retries (and fails again).
         pass(&manager, &agent, &mut messages, tokens, false).await;
-        assert_eq!(model.call_count(), 2);
+        assert_eq!(model.call_count(), 4);
         // Growth past RETRY_GROWTH retries at once (and fails again).
         let grown = (tokens as f64 * (1.0 + RETRY_GROWTH)) as u64 + 1;
         pass(&manager, &agent, &mut messages, grown, false).await;
-        assert_eq!(model.call_count(), 3);
+        assert_eq!(model.call_count(), 6);
         pass(&manager, &agent, &mut messages, grown, false).await;
-        assert_eq!(model.call_count(), 3, "backing off again");
+        assert_eq!(model.call_count(), 6, "backing off again");
         // A request goes through, here the one that succeeds.
         control.request_summary();
         assert!(pass(&manager, &agent, &mut messages, grown, false).await);
-        assert_eq!(model.call_count(), 4);
+        assert_eq!(model.call_count(), 7);
         // Each failed attempt is reported once, the backed-off calls not at all.
         let reported = events.lock().clone();
         assert_eq!(reported.len(), 4, "{reported:?}");
@@ -1291,7 +1311,7 @@ mod tests {
         // the request left nothing to cut).
         let mut messages = tool_loop(45);
         assert!(pass(&manager, &agent, &mut messages, tokens, false).await);
-        assert_eq!(model.call_count(), 5);
+        assert_eq!(model.call_count(), 8);
     }
 
     #[tokio::test]
@@ -1684,15 +1704,15 @@ mod tests {
 
     #[tokio::test]
     async fn overflow_retries_during_a_backoff() {
-        let (agent, model) = agent(&["", "SUMMARY"]);
+        let (agent, model) = agent(&["", "", "SUMMARY"]);
         let (manager, _events) = manager(Some(10_000), None);
         let mut messages = tool_loop(45);
         let tokens = heuristic(&messages);
         pass(&manager, &agent, &mut messages, tokens, false).await;
         pass(&manager, &agent, &mut messages, tokens, false).await;
-        assert_eq!(model.call_count(), 1);
-        assert!(pass(&manager, &agent, &mut messages, tokens, true).await);
         assert_eq!(model.call_count(), 2);
+        assert!(pass(&manager, &agent, &mut messages, tokens, true).await);
+        assert_eq!(model.call_count(), 3);
     }
 
     #[tokio::test]
